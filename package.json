@@ -1,0 +1,23 @@
+{
+  "name": "clueless",
+  "version": "0.1.0",
+  "description": "Discreet, keyboard-first desktop assistant powered by Pi SDK",
+  "main": "src/main/app-lifecycle.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.js",
+    "start": "electron src/main/app-lifecycle.js",
+    "dev": "node src/main/index.js",
+    "format": "node scripts/check.js --format",
+    "check": "node scripts/check.js",
+    "test": "node --test test/**/*.test.js"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "0.84.1",
+    "@earendil-works/pi-coding-agent": "0.84.1",
+    "electron": "^39.0.0"
+  }
+}

@@ -1,0 +1,130 @@
+{
+  "schema_version": 2,
+  "profile": "lite",
+  "project": {
+    "kind": "desktop",
+    "stacks": [
+      "electron",
+      "javascript",
+      "node"
+    ]
+  },
+  "capabilities": {
+    "application_scaffold": {
+      "status": "implemented",
+      "artifacts": [
+        "package.json",
+        "src/main/app-lifecycle.js",
+        "src/main/index.js"
+      ],
+      "verify": [
+        "npm run dev",
+        "npm run check"
+      ]
+    },
+    "knowledge_base": {
+      "status": "implemented",
+      "artifacts": [
+        "AGENTS.md",
+        "PRD.md",
+        "docs/index.md"
+      ],
+      "verify": [
+        "inspect: links resolve"
+      ]
+    },
+    "repository_commands": {
+      "status": "implemented",
+      "artifacts": [
+        "package.json",
+        "scripts/setup.js"
+      ],
+      "verify": [
+        "npm run setup",
+        "npm run check"
+      ]
+    },
+    "quality_checks": {
+      "status": "implemented",
+      "artifacts": [
+        "scripts/check.js",
+        "test/smoke.test.js"
+      ],
+      "verify": [
+        "npm test",
+        "npm run check"
+      ]
+    },
+    "interactive_legibility": {
+      "status": "implemented",
+      "artifacts": [
+        "renderer/shell.html",
+        "renderer/shell.js",
+        "renderer/styles/shell.css",
+        "renderer/styles/tokens.css",
+        "src/main/preload.js"
+      ],
+      "verify": [
+        "inspect: adapter exposes the critical surface",
+        "npm run check"
+      ]
+    },
+    "ci": {
+      "status": "deferred",
+      "artifacts": []
+    }
+  },
+  "managed_artifacts": [
+    ".harness/manifest.json",
+    "AGENTS.md",
+    "docs/index.md",
+    "package.json",
+    "prompts/code-review.md",
+    "prompts/dsa.md",
+    "prompts/explain.md",
+    "prompts/general.md",
+    "prompts/system-design.md",
+    "renderer/capture-surface.html",
+    "renderer/capture-surface.js",
+    "renderer/shell.html",
+    "renderer/shell.js",
+    "renderer/styles/shell.css",
+    "renderer/styles/tokens.css",
+    "scripts/check.js",
+    "scripts/setup.js",
+    "src/main/app-lifecycle.js",
+    "src/main/index.js",
+    "src/main/ipc.js",
+    "src/main/overlay-controller.js",
+    "src/main/preload.js",
+    "src/main/selection-preload.js",
+    "src/main/shortcuts.js",
+    "src/services/capabilities.js",
+    "src/services/capture-service.js",
+    "src/services/pi-gateway.js",
+    "src/services/prompt-catalog.js",
+    "src/services/session-store.js",
+    "src/services/settings-store.js",
+    "src/shared/contracts.js",
+    "src/shared/logger.js",
+    "test/smoke.test.js"
+  ],
+  "commands": {
+    "setup": "npm run setup",
+    "dev": "npm run dev",
+    "format": "npm run format",
+    "check": "npm run check",
+    "test": "npm test",
+    "eval": null,
+    "doctor": null,
+    "gc": null
+  },
+  "deferred": [
+    {
+      "capability": "ci",
+      "reason": "No CI provider is configured or established in the repository.",
+      "next_step": "Select and configure a CI provider when remote repository is established."
+    }
+  ],
+  "evidence_gaps": []
+}

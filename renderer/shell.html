@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Clueless</title>
+  <link rel="stylesheet" href="styles/tokens.css">
+  <link rel="stylesheet" href="styles/shell.css">
+</head>
+<body>
+  <main class="shell" aria-label="Clueless assistant">
+    <header class="command-rail drag" aria-label="Command rail">
+      <button class="rail-button no-drag" id="open-composer" type="button" title="Focus composer" aria-label="Focus composer">Open</button>
+      <button class="rail-button no-drag" id="capture-display" type="button" title="Capture active display" aria-label="Capture active display">Capture</button>
+      <button class="rail-button no-drag" id="capture-area" type="button" title="Capture a screen area" aria-label="Capture a screen area">Area</button>
+      <button class="rail-button no-drag unavailable" id="voice-input" type="button" title="Voice input unavailable" aria-label="Voice input unavailable" disabled>Voice</button>
+      <span class="rail-context" id="skill-label">general</span>
+      <span class="rail-context" id="language-label">auto</span>
+      <span class="state-label" id="state-label" role="status">Ready</span>
+      <button class="icon-button no-drag" id="pin-toggle" type="button" title="Toggle always on top" aria-label="Toggle always on top">Pin</button>
+      <button class="icon-button no-drag" id="clickthrough-toggle" type="button" title="Toggle click-through" aria-label="Toggle click-through">Pass</button>
+      <button class="icon-button no-drag" id="clear-session" type="button" title="Clear session" aria-label="Clear session">Clear</button>
+      <button class="icon-button no-drag" id="settings-toggle" type="button" title="Open settings" aria-label="Open settings">•••</button>
+    </header>
+
+    <section class="timeline" id="timeline" aria-label="Session timeline" aria-live="polite">
+      <div class="empty-state" id="empty-state">Ask a question or capture the active display.</div>
+    </section>
+
+    <form class="composer" id="composer">
+      <label class="sr-only" for="prompt-input">Ask Clueless</label>
+      <textarea id="prompt-input" rows="2" placeholder="Ask about this…" spellcheck="true"></textarea>
+      <div class="composer-actions">
+        <span class="composer-hint">Enter to send · Shift+Enter for newline</span>
+        <button class="secondary-button" id="stop-generation" type="button" hidden>Stop</button>
+        <button class="secondary-button" id="composer-area" type="button" title="Capture a screen area">Area</button>
+        <button class="primary-button" id="send-prompt" type="submit">Send</button>
+      </div>
+    </form>
+
+    <aside class="settings-drawer" id="settings-drawer" aria-label="Settings" hidden>
+      <div class="drawer-header">
+        <h2>Settings</h2>
+        <button class="icon-button" id="settings-close" type="button" aria-label="Close settings">Close</button>
+      </div>
+      <form id="settings-form">
+        <label for="provider-select">Provider</label>
+        <select id="provider-select" name="provider">
+          <option value="openai-codex">OpenAI Codex</option>
+          <option value="openai">OpenAI</option>
+          <option value="deepseek">DeepSeek</option>
+          <option value="gemini">Gemini</option>
+        </select>
+        <label for="model-input">Model</label>
+        <input id="model-input" name="model" autocomplete="off">
+        <label for="skill-select">Skill</label>
+        <select id="skill-select" name="skill">
+          <option value="general">General</option>
+          <option value="code-review">Code review</option>
+          <option value="dsa">Data structures</option>
+          <option value="system-design">System design</option>
+          <option value="explain">Explain</option>
+        </select>
+        <label for="language-input">Language</label>
+        <input id="language-input" name="language" autocomplete="off">
+        <label class="checkbox-row"><input id="presentation-mode" type="checkbox"> Presentation mode</label>
+        <label class="checkbox-row"><input id="voice-confirmation" type="checkbox"> Confirm voice before sending</label>
+        <p class="capability-note" id="auth-status">Provider status unavailable.</p>
+        <p class="capability-note" id="protection-status">Protection status unavailable.</p>
+        <div class="drawer-actions">
+          <button class="secondary-button" id="settings-cancel" type="button">Cancel</button>
+          <button class="primary-button" type="submit">Save</button>
+        </div>
+      </form>
+    </aside>
+  </main>
+  <script src="shell.js"></script>
+</body>
+</html>
