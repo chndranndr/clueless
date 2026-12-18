@@ -243,6 +243,20 @@ The rail must not expose every configuration option at once. Provider and protec
 6. The user can disable confirmation and auto-submit final transcripts in settings.
 7. Errors explain missing dependencies, permission denial, or provider failure and leave the rest of the assistant usable.
 
+The voice-composer flow above remains separate from Meeting mode; ordinary voice-composer submission is not wired in the current shell.
+
+### Meeting mode (implemented)
+
+1. The user selects exactly one audio source—Windows system loopback or microphone—and a separate transcription provider: when the configured Pi provider is `gemini`, the selector offers Gemini Live or local Sherpa; otherwise it offers OpenAI Realtime (default) or local Sherpa. Audio-source choice does not select the transcription provider.
+2. OpenAI mode requires an OpenAI API key resolved in the main process through Pi authentication; Pi Codex OAuth alone is not sufficient. Gemini Live mode requires a Gemini API key resolved in the main process through Pi authentication (`~/.pi/agent/auth.json`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY`). Sherpa requires no cloud transcription credentials. On an explicit “Download local English model” action, the main process downloads only the int8 files and `tokens.txt` for `csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17` at pinned Hugging Face revision `d42f2d9f7ca24806fb667456a18a9f1b60f70d16` (Apache-2.0), verifies file sizes and hashes, and stores them under `userData`; startup and Start never download model files. The model is English-only.
+3. The renderer converts captured audio to mono PCM16 at 24 kHz and sends bounded chunks over the allowlisted preload bridge. OpenAI mode streams those chunks to OpenAI Realtime using `gpt-live-transcribe`. Gemini Live mode resamples mono PCM16 24 kHz audio to 16 kHz and streams it over `BidiGenerateContent` with `inputAudioTranscription` enabled using the `x-goog-api-key` header. Sherpa mode keeps audio on-device and runs synchronous `sherpa-onnx@1.13.8` Node WebAssembly inference in a worker thread; the worker converts/resamples input to normalized 16 kHz Float32 samples. API keys remain in the main process.
+4. OpenAI and Gemini Live voice activity detection and Sherpa online endpoint snapshots produce upsertable interim/final transcript segments with application-owned segment IDs and timestamps relative to the input sample stream. Sherpa snapshots replace the current segment text rather than being appended as deltas. Stopping commits/finalizes the active segment before summary generation.
+5. The finalized transcript is sent to the configured Pi summary provider/model through the existing gateway, after any in-flight screen or chat request becomes idle. This summary boundary applies to all STT providers: local Sherpa keeps raw audio local, but transcript text leaves the device for the configured Pi provider. No provider fallback occurs.
+6. The finished meeting JSON records the transcription provider and is atomically saved under `userData/meetings`. Raw audio exists only in memory; neither audio nor meeting transcripts enter ordinary session history. Markdown export uses Electron's native save dialog and includes meeting metadata, provider, transcript timestamps, and summary sections.
+
+Meeting mode is independent of the ordinary voice composer and does not replace the existing screen/chat request flow.
+
+
 ### 5.7 Follow-up and session context
 
 - Every request belongs to a session id.
@@ -413,7 +427,7 @@ Priority meanings: **P0** required for the first usable rewrite, **P1** required
 
 | ID | Priority | Requirement | Acceptance |
 |---|---|---|---|
-| PI-001 | P0 | Route every text, image, and transcription request through `@earendil-works/pi-coding-agent`. | No direct provider SDK path exists in application code. |
+| PI-001 | P0 | Route text, image, and meeting-summary generation through `@earendil-works/pi-coding-agent`; support meeting speech transcription through an isolated OpenAI Realtime adapter, an isolated Gemini Live adapter authenticated via Pi's provider resolver, or local Sherpa WASM inference. | No generation path bypasses Pi; cloud transcription credentials are resolved by Pi and never exposed to the renderer; local Sherpa does not require cloud STT auth. |
 | PI-002 | P0 | Create restricted generation sessions with no tools, no extensions, no skills, no prompt templates, no themes, no context files, and in-memory session management. | A request cannot execute local tools or silently load workspace context. |
 | PI-003 | P0 | Support `openai`, `openai-codex`, `deepseek`, and `gemini` provider mappings through one adapter. | Provider/model availability and auth failures are explicit. |
 | PI-004 | P0 | Stream text deltas for capture, text, and voice requests. | All sources update the same answer surface incrementally. |

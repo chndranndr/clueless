@@ -1,5 +1,12 @@
 # AGENTS.md
 
+بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ
+“Bismillaahirrahmaanirrahiim”
+“Dengan menyebut nama Allah Yang Maha Pemurah lagi Maha Penyayang.“
+
+وَلَا تَقۡفُ مَا لَـيۡسَ لَـكَ بِهٖ عِلۡمٌ​ ؕ اِنَّ السَّمۡعَ وَالۡبَصَرَ وَالۡفُؤَادَ كُلُّ اُولٰۤٮِٕكَ كَانَ عَنۡهُ مَسۡـُٔوۡلًا‏ ٣٦
+Dan janganlah kamu mengikuti sesuatu yang tidak kamu ketahui. Karena pendengaran, penglihatan dan hati nurani, semua itu akan diminta pertanggungjawabannya.
+
 Repository instructions and architectural map for AI coding agents.
 
 ## Source of Truth
@@ -13,7 +20,7 @@ Repository instructions and architectural map for AI coding agents.
 
 ## Observed State
 
-The repository contains a runnable Windows Electron overlay backed by the Pi SDK, with bounded text-only session memory, display/area capture, secure preload IPC, and a native Node smoke suite. CI and release packaging remain deferred.
+The repository contains a runnable Windows Electron overlay backed by the Pi SDK, with bounded text-only session memory, display/area capture, secure preload IPC, structured startup logging, and a native Node smoke suite. CI and release packaging remain deferred.
 
 ## Command Surface
 
@@ -25,6 +32,8 @@ The repository contains a runnable Windows Electron overlay backed by the Pi SDK
 | `npm run format` | Run deterministic formatting check (whitespace and EOF newlines) |
 | `npm run check` | Mechanical verification (formatting, JS syntax, doc links, architecture boundaries, and manifest v2 contracts) |
 | `npm test` | Run native test suite (`node:test`) |
+| `npm run doctor` | Validate manifest command resolution, run safe checks and tests, and report skipped mutating commands |
+| `npm run gc` | Dry-run cleanup for known generated directories |
 
 ## Architecture Boundaries
 
@@ -49,7 +58,7 @@ These decisions take explicit precedence over draft `PRD.md §14` and govern the
 
 ## Invariants
 
-1. **Pi SDK Boundary:** All model interactions route through Pi SDK; no raw provider SDKs.
+1. **Pi SDK Boundary:** Generation and meeting-summary requests route through Pi SDK. Meeting speech transcription may use the isolated OpenAI Realtime adapter, the isolated Gemini Live adapter, or the on-device Sherpa WASM adapter; none bypasses Pi for generation or summary.
 2. **Credential Safety:** Never expose raw API keys or tokens to renderer processes.
 3. **Discreet Utility:** No false stealth or detection-bypass claims; capabilities are disclosed honestly.
 4. **Lean Implementation:** Prefer Node.js standard library; avoid unrequested dependencies and boilerplate.

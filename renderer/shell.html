@@ -13,7 +13,7 @@
       <button class="rail-button no-drag" id="open-composer" type="button" title="Focus composer" aria-label="Focus composer">Open</button>
       <button class="rail-button no-drag" id="capture-display" type="button" title="Capture active display" aria-label="Capture active display">Capture</button>
       <button class="rail-button no-drag" id="capture-area" type="button" title="Capture a screen area" aria-label="Capture a screen area">Area</button>
-      <button class="rail-button no-drag unavailable" id="voice-input" type="button" title="Voice input unavailable" aria-label="Voice input unavailable" disabled>Voice</button>
+      <button class="rail-button no-drag" id="meeting-toggle" type="button" title="Show Meeting mode" aria-label="Show Meeting mode" aria-controls="meeting-panel" aria-expanded="false">Meet</button>
       <span class="rail-context" id="skill-label">general</span>
       <span class="rail-context" id="language-label">auto</span>
       <span class="state-label" id="state-label" role="status">Ready</span>
@@ -22,6 +22,82 @@
       <button class="icon-button no-drag" id="clear-session" type="button" title="Clear session" aria-label="Clear session">Clear</button>
       <button class="icon-button no-drag" id="settings-toggle" type="button" title="Open settings" aria-label="Open settings">•••</button>
     </header>
+
+    <section class="meeting-panel" id="meeting-panel" aria-labelledby="meeting-title" hidden>
+      <header class="meeting-header">
+        <div class="meeting-heading">
+          <div class="meeting-title-row">
+            <h2 id="meeting-title">Meeting</h2>
+            <span class="meeting-indicator" aria-hidden="true"></span>
+            <span class="meeting-status" id="meeting-status" role="status" aria-live="polite">Ready</span>
+          </div>
+        </div>
+        <div class="meeting-header-right">
+          <output class="meeting-elapsed-value" id="meeting-duration" aria-label="Meeting elapsed time">00:00</output>
+          <button class="icon-button" id="meeting-hide" type="button" aria-label="Hide Meeting mode">Hide</button>
+        </div>
+      </header>
+
+      <div class="meeting-controls">
+        <div class="meeting-selects">
+          <div class="meeting-source-control">
+            <label for="meeting-source">Audio source</label>
+            <select id="meeting-source" aria-describedby="meeting-disclosure">
+              <option value="system-audio">System Audio</option>
+              <option value="microphone">Microphone</option>
+            </select>
+          </div>
+          <div class="meeting-provider-control">
+            <label for="meeting-transcription-provider">Transcription</label>
+            <select id="meeting-transcription-provider" aria-describedby="meeting-disclosure">
+              <option value="openai">OpenAI Realtime</option>
+              <option value="sherpa">Sherpa · Local EN</option>
+            </select>
+          </div>
+        </div>
+        <div class="meeting-actions">
+          <button class="primary-button meeting-primary-action" id="meeting-start" type="button" aria-describedby="meeting-disclosure" disabled>Start Meeting</button>
+          <button class="danger-button meeting-primary-action" id="meeting-stop" type="button" hidden>Stop Meeting</button>
+          <div class="meeting-audio-meter" id="meeting-audio-meter" aria-label="Audio input level" hidden>
+            <div class="meeting-audio-level" id="meeting-audio-level"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="meeting-model-install" id="meeting-model-install" hidden>
+        <span id="meeting-model-note">Sherpa is English-only. The local model is stored on this device and verified before use.</span>
+        <button class="secondary-button" id="meeting-model-download" type="button">Download local English model (~44 MB)</button>
+        <progress id="meeting-model-progress" max="100" value="0" aria-label="Local English model download progress" hidden></progress>
+        <span id="meeting-model-status" role="status" aria-live="polite"></span>
+      </div>
+      <p class="meeting-config-note" id="meeting-config-note" role="status">Checking transcription readiness…</p>
+      <p class="meeting-error" id="meeting-error" role="alert" hidden></p>
+
+      <div class="meeting-view-tabs" id="meeting-view-tabs" role="tablist" aria-label="Meeting view" hidden>
+        <button class="meeting-tab" id="meeting-tab-summary" type="button" role="tab" aria-selected="true">Summary</button>
+        <button class="meeting-tab" id="meeting-tab-transcript" type="button" role="tab" aria-selected="false">Transcript</button>
+      </div>
+
+      <div class="meeting-body">
+        <section class="meeting-transcript-section" id="meeting-transcript-section" aria-labelledby="meeting-transcript-title">
+          <div class="meeting-section-heading">
+            <h3 id="meeting-transcript-title">Live transcript</h3>
+          </div>
+          <ol class="meeting-transcript" id="meeting-transcript" aria-live="polite" aria-relevant="additions text">
+            <li class="meeting-empty">Transcript will appear here.</li>
+          </ol>
+        </section>
+        <section class="meeting-summary" id="meeting-summary" aria-labelledby="meeting-summary-title" hidden>
+          <div class="meeting-summary-header">
+            <h3 id="meeting-summary-title">Meeting summary</h3>
+            <button class="secondary-button meeting-export" id="meeting-export" type="button">Export Markdown</button>
+          </div>
+          <div class="meeting-summary-content" id="meeting-summary-content"></div>
+        </section>
+      </div>
+
+      <p class="meeting-disclosure" id="meeting-disclosure">OpenAI Realtime receives live audio for transcription. The finalized transcript is sent to your configured Pi summary provider.</p>
+    </section>
 
     <section class="timeline" id="timeline" aria-label="Session timeline" aria-live="polite">
       <div class="empty-state" id="empty-state">Ask a question or capture the active display.</div>
@@ -51,13 +127,25 @@
           <option value="deepseek">DeepSeek</option>
           <option value="gemini">Gemini</option>
         </select>
-        <label for="model-input">Model</label>
-        <input id="model-input" name="model" autocomplete="off">
+        <p class="capability-note" id="auth-status">Provider status unavailable.</p>
+        <div class="api-key-controls" id="api-key-controls" hidden>
+          <label for="provider-api-key" id="provider-api-key-label">API key</label>
+          <div class="api-key-row">
+            <input id="provider-api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste API key">
+            <button class="secondary-button" id="save-api-key" type="button">Save key</button>
+            <button class="secondary-button" id="clear-api-key" type="button" hidden>Clear</button>
+          </div>
+          <p class="capability-note" id="api-key-note"></p>
+        </div>
+        <label for="model-select">Model</label>
+        <select id="model-select" name="model"></select>
+        <p class="capability-note" id="model-note" hidden></p>
         <label for="skill-select">Skill</label>
         <select id="skill-select" name="skill">
           <option value="general">General</option>
           <option value="code-review">Code review</option>
           <option value="dsa">Data structures</option>
+          <option value="coding-test">Coding test (step-by-step)</option>
           <option value="system-design">System design</option>
           <option value="explain">Explain</option>
         </select>
@@ -65,10 +153,32 @@
         <input id="language-input" name="language" autocomplete="off">
         <label class="checkbox-row"><input id="presentation-mode" type="checkbox"> Presentation mode</label>
         <label class="checkbox-row"><input id="voice-confirmation" type="checkbox"> Confirm voice before sending</label>
-        <p class="capability-note" id="auth-status">Provider status unavailable.</p>
         <p class="capability-note" id="protection-status">Protection status unavailable.</p>
+        <section class="shortcut-reference" aria-labelledby="shortcut-reference-title">
+          <h3 id="shortcut-reference-title">Shortcuts</h3>
+          <dl class="shortcut-list">
+            <div class="shortcut-row">
+              <dt>Toggle overlay</dt>
+              <dd><kbd>Ctrl/Cmd+Shift+Space</kbd></dd>
+            </div>
+            <div class="shortcut-row">
+              <dt>Capture active display</dt>
+              <dd><kbd>Ctrl/Cmd+Shift+C</kbd></dd>
+            </div>
+            <div class="shortcut-row">
+              <dt>Capture an area</dt>
+              <dd><kbd>Ctrl/Cmd+Shift+A</kbd></dd>
+            </div>
+            <div class="shortcut-row">
+              <dt>Open Settings</dt>
+              <dd><kbd>Ctrl/Cmd+Shift+,</kbd></dd>
+            </div>
+          </dl>
+          <p class="shortcut-note">Ctrl on Windows · Cmd on macOS.</p>
+        </section>
         <div class="drawer-actions">
           <button class="secondary-button" id="settings-cancel" type="button">Cancel</button>
+          <button class="secondary-button" id="settings-exit" type="button">Exit</button>
           <button class="primary-button" type="submit">Save</button>
         </div>
       </form>

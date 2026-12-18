@@ -1,6 +1,8 @@
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const vm = require('node:vm');
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
@@ -14,15 +16,18 @@ const {
   OVERLAY_STATES,
   STATE_TRANSITIONS
 } = require('../src/shared/contracts');
-const { formatLog } = require('../src/shared/logger');
-const { SettingsStore } = require('../src/services/settings-store');
+const { formatLog, logger } = require('../src/shared/logger');
+const { SettingsStore, getAuthStatus } = require('../src/services/settings-store');
 const { SessionStore } = require('../src/services/session-store');
 const { PromptCatalog } = require('../src/services/prompt-catalog');
 const { logicalSelectionToPixels, CaptureService } = require('../src/services/capture-service');
+const { OverlayController } = require('../src/main/overlay-controller');
+const { createApplication, configureMediaSession, clearMediaSession } = require('../src/main/app-lifecycle');
 const { bindSelectionSurface } = require('../renderer/capture-surface');
 const { IPC_CHANNELS, registerIpcHandlers } = require('../src/main/ipc');
+const { createBridge } = require('../src/main/preload');
 const { PiGateway, assertSupportedPiRuntime, isSupportedPiRuntime } = require('../src/services/pi-gateway');
-const { registerShortcuts, validateShortcutMap } = require('../src/main/shortcuts');
+const { DEFAULT_SHORTCUTS, registerShortcuts, validateShortcutMap } = require('../src/main/shortcuts');
 
 describe('Scaffold Smoke Tests', () => {
   test('health status returns ok with platform metadata', () => {
@@ -251,15 +256,29 @@ describe('Scaffold Smoke Tests', () => {
     };
     const store = new SettingsStore(options);
     try {
-      const saved = store.saveSettings({ provider: 'openai', model: 'gpt-test', presentationMode: true });
+      assert.equal(store.getPublicSettings().meetingTranscriptionProvider, 'openai');
+      const saved = store.saveSettings({
+        provider: 'openai',
+        meetingTranscriptionProvider: 'sherpa',
+        model: 'gpt-test',
+        presentationMode: true
+      });
+      assert.equal(saved.provider, 'openai');
+      assert.equal(saved.meetingTranscriptionProvider, 'sherpa');
       assert.equal(saved.auth.maskedSuffix, '...1234');
       assert.equal(saved.presentationMode, true);
       assert.doesNotMatch(JSON.stringify(saved), /synthetic-test-key-1234/);
       assert.throws(() => store.saveSettings({ unknown: true }), /Unknown setting/);
+      assert.throws(
+        () => store.saveSettings({ meetingTranscriptionProvider: 'local' }),
+        /Invalid meeting transcription provider/
+      );
 
       const persisted = JSON.parse(fs.readFileSync(path.join(directory, 'settings.json'), 'utf8'));
       assert.equal(Object.prototype.hasOwnProperty.call(persisted, 'auth'), false);
-      assert.equal(new SettingsStore(options).getPublicSettings().model, 'gpt-test');
+      assert.equal(persisted.provider, 'openai');
+      assert.equal(persisted.meetingTranscriptionProvider, 'sherpa');
+      assert.equal(new SettingsStore(options).getPublicSettings().meetingTranscriptionProvider, 'sherpa');
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
@@ -287,8 +306,13 @@ describe('Scaffold Smoke Tests', () => {
   test('prompt catalog applies language constraints only to code skills', () => {
     const catalog = new PromptCatalog();
     assert.ok(catalog.getSkillPrompt('general').length > 0);
+    assert.ok(catalog.listSkills().includes('coding-test'));
+    assert.match(catalog.getSkillPrompt('coding-test'), /Inspect & Print Input/);
+    assert.match(catalog.getSkillPrompt('coding-test', 'python'), /Language constraint: use python/);
     assert.match(catalog.getSkillPrompt('dsa', 'python'), /Language constraint: use python/);
     assert.throws(() => catalog.getSkillPrompt('dsa', 'not a language'), /Invalid programming language/);
+    const shellHtml = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'shell.html'), 'utf8');
+    assert.match(shellHtml, /<option value="coding-test">/);
   });
 
   test('capture coordinate conversion respects display origins, scale, and bounds', () => {
@@ -306,6 +330,38 @@ describe('Scaffold Smoke Tests', () => {
       /outside the captured display/
     );
   });
+  test('overlay reasserts Windows z-order without moving disabled windows', () => {
+    const calls = [];
+    const window = {
+      on() {},
+      getBounds: () => ({ x: 0, y: 0, width: 440, height: 620 }),
+      setAlwaysOnTop: (...args) => calls.push(['setAlwaysOnTop', ...args]),
+      setContentProtection() {},
+      setIgnoreMouseEvents() {},
+      show: () => calls.push(['show']),
+      moveTop: () => calls.push(['moveTop'])
+    };
+    const overlay = new OverlayController({
+      windowFactory: () => window,
+      settingsStore: {
+        getPublicSettings: () => ({ alwaysOnTop: true, contentProtection: false, displayFollow: false })
+      }
+    });
+
+    overlay.show();
+    overlay.reconcileAfterCreate();
+
+    assert.equal(
+      calls.filter((call) => call[0] === 'setAlwaysOnTop' && call[1] === true && call[2] === 'screen-saver').length,
+      3
+    );
+    assert.equal(calls.filter((call) => call[0] === 'moveTop').length, 2);
+    assert.equal(overlay.getState().visible, true);
+
+    calls.length = 0;
+    overlay.setAlwaysOnTop(false);
+    assert.deepEqual(calls, [['setAlwaysOnTop', false]]);
+  });
   test('IPC area cancellation returns without session events or renderer-selected display', async () => {
     const handlers = new Map();
     const ipcMain = {
@@ -313,6 +369,8 @@ describe('Scaffold Smoke Tests', () => {
       removeHandler() {}
     };
     const sessionEvents = [];
+    let quitCalls = 0;
+    const app = { quit: () => { quitCalls += 1; } };
     let captureOptions;
     const captureService = {
       captureDisplay: async () => {
@@ -328,6 +386,7 @@ describe('Scaffold Smoke Tests', () => {
     };
     const unregister = registerIpcHandlers({
       ipcMain,
+      app,
       gateway: { executeRequest: async () => [], abortActivePiRun: async () => false },
       captureService,
       settingsStore: { getPublicSettings: () => ({ provider: 'openai-codex', model: 'default', skill: 'general', language: 'auto' }) },
@@ -355,7 +414,131 @@ describe('Scaffold Smoke Tests', () => {
     assert.equal(captureOptions.display, undefined);
     assert.equal(sent.length, 0);
     assert.equal(sessionEvents.length, 0);
+    const quitResult = await handlers.get(IPC_CHANNELS.quit)();
+    assert.deepEqual(quitResult, { quitting: true });
+    assert.equal(quitCalls, 1);
     unregister();
+  });
+
+  test('IPC lists provider models and rejects a model the provider does not expose', async () => {
+    const handlers = new Map();
+    const ipcMain = {
+      handle(channel, listener) { handlers.set(channel, listener); },
+      removeHandler(channel) { handlers.delete(channel); }
+    };
+    const saved = [];
+    const unregister = registerIpcHandlers({
+      ipcMain,
+      app: { quit() {} },
+      gateway: {
+        executeRequest: async () => [],
+        abortActivePiRun: async () => false,
+        listModels: async (provider) => ({
+          provider,
+          available: true,
+          defaultModel: 'gpt-5.5',
+          resolvedDefaultModel: 'gpt-5.5',
+          models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }]
+        })
+      },
+      captureService: {},
+      settingsStore: {
+        getPublicSettings: () => ({ provider: 'openai-codex', model: 'default', skill: 'general', language: 'auto' }),
+        saveSettings: (patch) => {
+          saved.push(patch);
+          return { provider: 'openai-codex', model: 'default', skill: 'general', language: 'auto', ...patch };
+        }
+      },
+      sessionStore: { appendEvent() {}, getHistory: () => [], clearSession: () => true },
+      promptCatalog: { getSkillPrompt: () => 'system' }
+    });
+
+    assert.deepEqual(await handlers.get(IPC_CHANNELS.getModels)(null, {}), {
+      provider: 'openai-codex',
+      available: true,
+      defaultModel: 'gpt-5.5',
+      resolvedDefaultModel: 'gpt-5.5',
+      models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }]
+    });
+    await assert.rejects(handlers.get(IPC_CHANNELS.getModels)(null, { provider: 'nope' }), /Unsupported provider/);
+    await assert.rejects(
+      handlers.get(IPC_CHANNELS.saveSettings)(null, { provider: 'openai-codex', model: 'gpt-6-luna' }),
+      (error) => error.code === 'MODEL_UNAVAILABLE' && /gpt-6-luna is not available/.test(error.message)
+    );
+    assert.deepEqual(saved, []);
+    assert.deepEqual(
+      await handlers.get(IPC_CHANNELS.saveSettings)(null, { provider: 'openai-codex', model: 'gpt-5.5', skill: 'general' }),
+      { provider: 'openai-codex', model: 'gpt-5.5', skill: 'general', language: 'auto' }
+    );
+    assert.deepEqual(
+      await handlers.get(IPC_CHANNELS.saveSettings)(null, { model: 'default' }),
+      { provider: 'openai-codex', model: 'default', skill: 'general', language: 'auto' }
+    );
+    assert.deepEqual(saved, [
+      { provider: 'openai-codex', model: 'gpt-5.5', skill: 'general' },
+      { model: 'default' }
+    ]);
+    unregister();
+  });
+
+  test('Meeting capture diagnostics reach the logger only from the overlay with bounded fields', async () => {
+    const handlers = new Map();
+    const ipcMain = {
+      handle(channel, listener) { handlers.set(channel, listener); },
+      removeHandler(channel) { handlers.delete(channel); }
+    };
+    const overlayWebContents = {};
+    const unregister = registerIpcHandlers({
+      ipcMain,
+      app: { quit() {} },
+      gateway: { executeRequest: async () => [], abortActivePiRun: async () => false },
+      captureService: {},
+      settingsStore: { getPublicSettings: () => ({}) },
+      sessionStore: { appendEvent() {}, getHistory: () => [], clearSession: () => true },
+      promptCatalog: { getSkillPrompt: () => 'system' },
+      overlayController: { getWindow: () => ({ webContents: overlayWebContents }) },
+      meetingService: {}
+    });
+    const records = [];
+    const originalInfo = logger.info;
+    logger.info = (...args) => records.push(args);
+    try {
+      const bridge = createBridge({
+        invoke: (channel, payload) => handlers.get(channel)({ sender: overlayWebContents }, payload)
+      });
+      const payload = {
+        stage: 'request-failed',
+        source: 'system-audio',
+        errorName: 'NotAllowedError',
+        errorMessage: 'Permission denied from https://example.invalid/capture'
+      };
+      assert.deepEqual(await bridge.reportMeetingCaptureDiagnostic(payload), { reported: true });
+      assert.deepEqual(records, [[
+        'meeting_capture_diagnostic',
+        {
+          stage: 'request-failed',
+          source: 'system-audio',
+          errorName: 'NotAllowedError',
+          errorMessage: 'Permission denied from [url]'
+        }
+      ]]);
+      const diagnosticHandler = handlers.get(IPC_CHANNELS.meetingCaptureDiagnostic);
+      assert.throws(() => diagnosticHandler({ sender: {} }, payload), /overlay renderer/);
+      assert.throws(() => diagnosticHandler({ sender: overlayWebContents }, { ...payload, stack: 'private stack' }), /invalid fields/);
+      assert.throws(() => diagnosticHandler({ sender: overlayWebContents }, { ...payload, source: 'display' }), /invalid source/);
+      assert.throws(
+        () => diagnosticHandler({ sender: overlayWebContents }, { stage: 'blocked', source: 'system-audio', reason: 'unknown' }),
+        /invalid reason/
+      );
+      assert.throws(
+        () => diagnosticHandler({ sender: overlayWebContents }, { ...payload, errorMessage: 'x'.repeat(241) }),
+        /invalid error message/
+      );
+      assert.equal(records.length, 1);
+    } finally {
+      logger.info = originalInfo;
+      unregister();
+    }
   });
 
   test('IPC preserves complete streamed answers for follow-up context', async () => {
@@ -379,6 +562,7 @@ describe('Scaffold Smoke Tests', () => {
     };
     const unregister = registerIpcHandlers({
       ipcMain,
+      app: { quit() {} },
       gateway,
       captureService: {},
       settingsStore: { getPublicSettings: () => ({ provider: 'openai-codex', model: 'default', skill: 'general', language: 'auto' }) },
@@ -429,6 +613,7 @@ describe('Scaffold Smoke Tests', () => {
     };
     const unregister = registerIpcHandlers({
       ipcMain,
+      app: { quit() {} },
       gateway,
       captureService: {
         captureDisplay: async () => { throw new Error('unused'); },
@@ -469,7 +654,7 @@ describe('Scaffold Smoke Tests', () => {
     unregister();
   });
 
-  test('renderer submit adds the trimmed prompt to the timeline before sending', () => {
+  test('renderer submission and meeting capture rejection are reported', async () => {
     class Element {
       constructor() {
         this.children = [];
@@ -482,6 +667,11 @@ describe('Scaffold Smoke Tests', () => {
         this.textContent = '';
         this.innerHTML = '';
       }
+      setAttribute(name, value) {
+        if (!this.attributes) this.attributes = new Map();
+        this.attributes.set(name, value);
+      }
+      focus() {}
       addEventListener(type, listener) { this.listeners.set(type, listener); }
       append(...nodes) { this.children.push(...nodes); }
       replaceChildren(...nodes) { this.children = [...nodes]; }
@@ -491,21 +681,45 @@ describe('Scaffold Smoke Tests', () => {
     const ids = [
       'timeline', 'state-label', 'stop-generation', 'composer', 'prompt-input',
       'open-composer', 'capture-display', 'capture-area', 'composer-area',
-      'settings-toggle', 'settings-close', 'settings-cancel', 'clear-session',
+      'settings-drawer', 'settings-toggle', 'settings-close', 'settings-cancel', 'settings-exit', 'clear-session',
       'clickthrough-toggle', 'pin-toggle', 'settings-form', 'provider-select',
-      'model-input', 'skill-select', 'language-input', 'skill-label', 'language-label',
-      'presentation-mode', 'voice-confirmation', 'auth-status', 'protection-status'
+      'model-select', 'model-note', 'skill-select', 'language-input', 'skill-label', 'language-label',
+      'presentation-mode', 'voice-confirmation', 'auth-status', 'protection-status',
+      'api-key-controls', 'provider-api-key-label', 'provider-api-key', 'save-api-key', 'clear-api-key', 'api-key-note',
+      'meeting-toggle', 'meeting-panel', 'meeting-status', 'meeting-hide', 'meeting-source',
+      'meeting-disclosure', 'meeting-transcription-provider', 'meeting-model-install', 'meeting-model-note',
+      'meeting-model-download', 'meeting-model-progress', 'meeting-model-status',
+      'meeting-start', 'meeting-stop', 'meeting-duration', 'meeting-config-note', 'meeting-error',
+      'meeting-transcript', 'meeting-summary', 'meeting-summary-content', 'meeting-export'
     ];
     const elements = new Map(ids.map((id) => [id, new Element()]));
     const document = {
       getElementById: (id) => elements.get(id),
       createElement: () => new Element()
     };
+    let quitCalls = 0;
+    let displayCalls = 0;
+    let areaCalls = 0;
+    let shortcutCallback;
+    const captureDiagnostics = [];
+    const savedPatches = [];
+    const savedApiKeys = [];
+    let geminiKeyConfigured = false;
+    let currentSettings = {
+      provider: 'openai-codex',
+      meetingTranscriptionProvider: 'openai',
+      model: 'default',
+      skill: 'general',
+      language: 'auto',
+      presentationMode: false,
+      voiceConfirmation: true
+    };
     const api = {
       sendPrompt: () => new Promise(() => {}),
-      captureDisplay: async () => ({}),
-      captureArea: async () => ({}),
+      captureDisplay: async () => { displayCalls += 1; return {}; },
+      captureArea: async () => { areaCalls += 1; return {}; },
       abort: async () => ({}),
+      quit: async () => { quitCalls += 1; return { quitting: true }; },
       getSettings: async () => ({
         provider: 'openai-codex',
         model: 'default',
@@ -513,21 +727,90 @@ describe('Scaffold Smoke Tests', () => {
         language: 'auto',
         presentationMode: false,
         voiceConfirmation: true,
-        auth: { configured: false }
+        auth: { configured: false, source: 'none', maskedSuffix: null, stored: false }
       }),
-      saveSettings: async () => ({}),
+      getProviderAuth: async ({ provider }) => ({
+        provider,
+        auth: provider === 'gemini' && geminiKeyConfigured
+          ? { configured: true, source: 'pi-auth', maskedSuffix: '...9876', stored: true }
+          : { configured: false, source: 'none', maskedSuffix: null, stored: false }
+      }),
+      saveProviderApiKey: async ({ provider, apiKey }) => {
+        savedApiKeys.push({ provider, apiKey });
+        if (provider === 'gemini') geminiKeyConfigured = true;
+        return {
+          provider,
+          auth: { configured: true, source: 'pi-auth', maskedSuffix: `...${apiKey.slice(-4)}`, stored: true }
+        };
+      },
+      clearProviderApiKey: async ({ provider }) => {
+        if (provider === 'gemini') geminiKeyConfigured = false;
+        return {
+          provider,
+          auth: { configured: false, source: 'none', maskedSuffix: null, stored: false }
+        };
+      },
+      getMeetingStatus: async () => ({ transcriptionConfigured: true }),
+      getModels: async ({ provider }) => provider === 'deepseek'
+        ? {
+            provider,
+            available: true,
+            defaultModel: 'deepseek-v4-pro',
+            resolvedDefaultModel: 'deepseek-v4-pro',
+            models: [{ id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' }]
+          }
+        : provider === 'gemini'
+          ? {
+              provider,
+              available: true,
+              defaultModel: 'gemini-3.1-pro-preview',
+              resolvedDefaultModel: geminiKeyConfigured ? 'gemini-2.5-pro' : 'gemini-3.1-pro-preview',
+              models: geminiKeyConfigured
+                ? [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' }, { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' }]
+                : [{ id: 'gemini-3.1-pro-preview', name: 'Gemini 3.1 Pro Preview' }]
+            }
+          : {
+              provider,
+              available: true,
+              defaultModel: 'gpt-5.5',
+              resolvedDefaultModel: 'gpt-5.5',
+              models: [{ id: 'gpt-5.4', name: 'GPT-5.4' }, { id: 'gpt-5.5', name: 'GPT-5.5' }]
+            },
+      startMeeting: async () => ({ meetingId: 'meeting_diagnostic' }),
+      beginMeetingCapture: async () => ({}),
+      appendMeetingAudio: async () => ({}),
+      stopMeeting: async () => ({}),
+      cancelMeeting: async () => ({}),
+      exportMeeting: async () => ({}),
+      downloadSherpaModel: async () => ({}),
+      saveSettings: async (patch) => {
+        savedPatches.push(patch);
+        currentSettings = { ...currentSettings, ...patch };
+        return { ...currentSettings };
+      },
       clearSession: async () => ({}),
       getCapabilities: async () => ({ contentProtection: { supported: true } }),
       setClickThrough: async () => ({ enabled: false }),
+      reportMeetingCaptureDiagnostic: (diagnostic) => {
+        captureDiagnostics.push(diagnostic);
+        return Promise.resolve();
+      },
       onEvent() {},
       onStateChange() {},
-      onShortcut() {}
+      onMeetingEvent() {},
+      onShortcut: (callback) => { shortcutCallback = callback; }
     };
     const shellSource = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'shell.js'), 'utf8');
     vm.runInNewContext(shellSource, {
       window: { clueless: api },
       document,
-      navigator: { clipboard: { writeText: async () => {} } },
+      navigator: {
+        clipboard: { writeText: async () => {} },
+        mediaDevices: {
+          getDisplayMedia: () => Promise.reject(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' })),
+          getUserMedia: () => Promise.reject(new Error('Microphone unavailable'))
+        }
+      },
       console,
       setTimeout,
       clearTimeout
@@ -542,6 +825,118 @@ describe('Scaffold Smoke Tests', () => {
     assert.equal(prevented, true);
     assert.match(entry.children[0].innerHTML, /user/);
     assert.match(entry.children[1].innerHTML, /Change the language to Java/);
+    const drawer = elements.get('settings-drawer');
+    drawer.hidden = true;
+    shortcutCallback('captureDisplay');
+    shortcutCallback('captureArea');
+    shortcutCallback('openSettings');
+    assert.equal(displayCalls, 1);
+    assert.equal(areaCalls, 1);
+    assert.equal(drawer.hidden, false);
+    elements.get('settings-exit').listeners.get('click')();
+    assert.equal(quitCalls, 1);
+    await new Promise(setImmediate);
+
+    const modelSelect = elements.get('model-select');
+    assert.deepEqual(modelSelect.children.map((option) => [option.value, option.textContent]), [
+      ['default', 'Default (gpt-5.5)'],
+      ['gpt-5.4', 'GPT-5.4 (gpt-5.4)'],
+      ['gpt-5.5', 'GPT-5.5 (gpt-5.5)']
+    ]);
+    assert.equal(modelSelect.value, 'default');
+    assert.equal(elements.get('model-note').hidden, true);
+
+    modelSelect.value = 'gpt-5.4';
+    elements.get('provider-select').value = 'deepseek';
+    elements.get('provider-select').listeners.get('change')();
+    await new Promise(setImmediate);
+    assert.deepEqual(modelSelect.children.map((option) => [option.value, option.textContent]), [
+      ['default', 'Default (deepseek-v4-pro)'],
+      ['deepseek-v4-pro', 'DeepSeek V4 Pro (deepseek-v4-pro)']
+    ]);
+    assert.equal(modelSelect.value, 'default');
+    assert.equal(elements.get('model-note').hidden, false);
+    assert.match(elements.get('model-note').textContent, /Model gpt-5\.4 is not available for deepseek/);
+
+    elements.get('settings-form').listeners.get('submit')({ preventDefault() {} });
+    await new Promise(setImmediate);
+    assert.deepEqual(savedPatches.map((patch) => ({ ...patch })), [{
+      provider: 'deepseek',
+      model: 'default',
+      skill: 'general',
+      language: 'auto',
+      presentationMode: false,
+      voiceConfirmation: true
+    }]);
+
+    elements.get('provider-select').value = 'gemini';
+    elements.get('provider-select').listeners.get('change')();
+    await new Promise(setImmediate);
+    assert.equal(elements.get('api-key-controls').hidden, false);
+    assert.equal(elements.get('provider-api-key-label').textContent, 'Gemini API key');
+    elements.get('provider-api-key').value = 'AIzaSyTestGeminiKey9876';
+    await elements.get('save-api-key').listeners.get('click')();
+    await new Promise(setImmediate);
+    assert.deepEqual(savedApiKeys, [{ provider: 'gemini', apiKey: 'AIzaSyTestGeminiKey9876' }]);
+    assert.equal(elements.get('provider-api-key').value, '');
+    assert.equal(elements.get('auth-status').textContent, 'Authentication: pi-auth ...9876');
+    assert.equal(elements.get('clear-api-key').hidden, false);
+    assert.deepEqual(modelSelect.children.map((option) => option.value), ['default', 'gemini-2.5-pro', 'gemini-2.5-flash']);
+
+    // Saving Gemini provider updates Meeting transcription options to Gemini Live or Local Sherpa
+    const meetingProviderSelect = elements.get('meeting-transcription-provider');
+    assert.deepEqual(meetingProviderSelect.children.map((option) => [option.value, option.textContent]), [
+      ['openai', 'OpenAI Realtime'],
+      ['sherpa', 'Sherpa · Local EN']
+    ]);
+    elements.get('settings-form').listeners.get('submit')({ preventDefault() {} });
+    await new Promise(setImmediate);
+    assert.deepEqual(meetingProviderSelect.children.map((option) => [option.value, option.textContent]), [
+      ['gemini', 'Gemini Live'],
+      ['sherpa', 'Sherpa · Local EN']
+    ]);
+    assert.equal(meetingProviderSelect.value, 'gemini');
+    assert.match(elements.get('meeting-disclosure').textContent, /Gemini Live/);
+
+    // User can choose local Sherpa while using Gemini provider
+    meetingProviderSelect.value = 'sherpa';
+    await meetingProviderSelect.listeners.get('change')();
+    await new Promise(setImmediate);
+    assert.equal(meetingProviderSelect.value, 'sherpa');
+    assert.match(elements.get('meeting-disclosure').textContent, /Sherpa transcription is English-only/);
+
+    // Switch back to Gemini Live so meeting-start stays enabled for the capture diagnostic check below
+    meetingProviderSelect.value = 'gemini';
+    await meetingProviderSelect.listeners.get('change')();
+    await new Promise(setImmediate);
+    assert.equal(meetingProviderSelect.value, 'gemini');
+    assert.match(elements.get('meeting-disclosure').textContent, /Gemini Live/);
+
+    elements.get('meeting-source').value = 'system-audio';
+    elements.get('meeting-start').listeners.get('click')();
+    await new Promise(setImmediate);
+    assert.deepEqual(captureDiagnostics.map(({ stage, source, errorName, errorMessage }) => [
+      stage, source, errorName, errorMessage
+    ]), [
+      ['start-click', 'system-audio', undefined, undefined],
+      ['request-start', 'system-audio', undefined, undefined],
+      ['request-failed', 'system-audio', 'NotAllowedError', 'Permission denied']
+    ]);
+  });
+  test('Settings shortcut reference lists every global shortcut', () => {
+    const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'shell.html'), 'utf8');
+    const reference = html.match(/<section\s+class="shortcut-reference"[^>]*>[\s\S]*?<\/section>/)?.[0];
+    assert.ok(reference);
+
+    const entries = [...reference.matchAll(/<dt>([^<]+)<\/dt>\s*<dd><kbd>([^<]+)<\/kbd><\/dd>/g)]
+      .map((match) => [match[1], match[2]]);
+    assert.deepEqual(entries, [
+      ['Toggle overlay', 'Ctrl/Cmd+Shift+Space'],
+      ['Capture active display', 'Ctrl/Cmd+Shift+C'],
+      ['Capture an area', 'Ctrl/Cmd+Shift+A'],
+      ['Open Settings', 'Ctrl/Cmd+Shift+,']
+    ]);
+    assert.match(reference, /Ctrl on Windows · Cmd on macOS\./);
   });
 
   test('CaptureService converts an area-selection cancellation into CAPTURE_CANCELLED', async () => {
@@ -552,6 +947,44 @@ describe('Scaffold Smoke Tests', () => {
       }),
       (error) => error.code === 'CAPTURE_CANCELLED' && error.retryable === false
     );
+  });
+  test('area selection raises its transient window and preserves cancellation', async () => {
+    const calls = [];
+    let closed;
+    class FakeSelectionWindow {
+      constructor() {
+        this.webContents = { on: () => {} };
+      }
+      setAlwaysOnTop(...args) { calls.push(['setAlwaysOnTop', ...args]); }
+      show() { calls.push(['show']); }
+      focus() { calls.push(['focus']); }
+      moveTop() { calls.push(['moveTop']); }
+      on(event, listener) {
+        if (event === 'closed') closed = listener;
+      }
+      loadFile() { return Promise.resolve(); }
+      isDestroyed() { return false; }
+      close() {}
+    }
+    const service = new CaptureService({
+      BrowserWindow: FakeSelectionWindow,
+      selectionHtmlPath: 'selection.html'
+    });
+    const pending = service.captureArea({
+      display: { id: 'display-1', bounds: { x: 0, y: 0, width: 100, height: 100 }, scaleFactor: 1 }
+    });
+    closed();
+
+    await assert.rejects(
+      pending,
+      (error) => error.code === 'CAPTURE_CANCELLED' && error.retryable === false
+    );
+    assert.deepEqual(calls, [
+      ['setAlwaysOnTop', true, 'screen-saver'],
+      ['show'],
+      ['focus'],
+      ['moveTop']
+    ]);
   });
 
   test('selection cancellation clears an active drag before mouseup', () => {
@@ -585,6 +1018,12 @@ describe('Scaffold Smoke Tests', () => {
   });
 
   test('shortcut registration rejects arrows and duplicate accelerators', () => {
+    assert.deepEqual(DEFAULT_SHORTCUTS, {
+      toggle: 'CommandOrControl+Shift+Space',
+      captureDisplay: 'CommandOrControl+Shift+C',
+      captureArea: 'CommandOrControl+Shift+A',
+      openSettings: 'CommandOrControl+Shift+,'
+    });
     assert.throws(() => validateShortcutMap({ capture: 'ArrowLeft' }), /Arrow-key accelerators/);
     assert.throws(() => validateShortcutMap({ first: 'Ctrl+K', second: 'ctrl+k' }), /Shortcut accelerator conflict/);
 
@@ -598,6 +1037,140 @@ describe('Scaffold Smoke Tests', () => {
     assert.equal(result.registered, true);
     assert.equal(registered.length, 1);
     assert.equal(typeof registered[0].handler, 'function');
+  });
+  test('system loopback uses stable main-frame identity and stays scoped to the overlay', async () => {
+    let displayHandler;
+    let permissionRequestHandler;
+    const shellPath = path.join(__dirname, '..', 'renderer', 'shell.html');
+    const shellUrl = pathToFileURL(shellPath).href;
+    const mainFrame = { url: shellUrl, processId: 10, routingId: 20, parent: null };
+    const webContents = { getURL: () => shellUrl, mainFrame };
+    const mediaSession = {
+      setDisplayMediaRequestHandler: (handler) => { displayHandler = handler; },
+      setPermissionRequestHandler: (handler) => { permissionRequestHandler = handler; }
+    };
+    configureMediaSession({
+      electron: { session: { defaultSession: mediaSession } },
+      overlayController: { shellPath, getWindow: () => ({ webContents }) }
+    });
+    const frame = { url: shellUrl, processId: 10, routingId: 20, parent: null };
+    const subframe = { url: shellUrl, processId: 10, routingId: 21, parent: mainFrame };
+    const invokeDisplay = (request) => new Promise((resolve) => displayHandler(request, resolve));
+    const invokePermission = (sender, permission, details) => new Promise((resolve) => {
+      permissionRequestHandler(sender, permission, resolve, details);
+    });
+    const baseRequest = {
+      frame,
+      securityOrigin: 'null',
+      videoRequested: true,
+      audioRequested: true,
+      userGesture: true
+    };
+
+    assert.deepEqual(await invokeDisplay({ ...baseRequest, userGesture: false }), {});
+    assert.deepEqual(await invokeDisplay({ ...baseRequest, frame: subframe }), {});
+    assert.deepEqual(await invokeDisplay(baseRequest), { video: frame, audio: 'loopback' });
+    assert.deepEqual(await invokeDisplay({ ...baseRequest, securityOrigin: 'https://other.example' }), {});
+    assert.equal(await invokePermission(webContents, 'display-capture', {
+      isMainFrame: true, requestingUrl: shellUrl
+    }), true);
+    assert.equal(await invokePermission(webContents, 'display-capture', {
+      isMainFrame: false, requestingUrl: shellUrl
+    }), false);
+    assert.equal(await invokePermission(webContents, 'media', {
+      isMainFrame: true, requestingUrl: shellUrl, securityOrigin: 'file://', mediaTypes: ['audio']
+    }), true);
+    assert.equal(await invokePermission(webContents, 'media', {
+      isMainFrame: true, requestingUrl: shellUrl, securityOrigin: 'file:///', mediaTypes: []
+    }), true);
+    if (process.platform === 'win32') {
+      const swappedDriveUrl = shellUrl.replace(/^file:\/\/\/([a-zA-Z]):/, (_match, drive) => (
+        `file:///${drive === drive.toUpperCase() ? drive.toLowerCase() : drive.toUpperCase()}:`
+      ));
+      assert.equal(await invokePermission(webContents, 'media', {
+        isMainFrame: true, requestingUrl: swappedDriveUrl, securityOrigin: 'file:///', mediaTypes: []
+      }), true);
+    }
+    assert.equal(await invokePermission(webContents, 'media', {
+      isMainFrame: true, requestingUrl: shellUrl, securityOrigin: 'file://', mediaTypes: ['audio', 'video']
+    }), false);
+    assert.equal(await invokePermission(webContents, 'media', {
+      isMainFrame: true, requestingUrl: shellUrl, securityOrigin: 'file://', mediaTypes: ['video']
+    }), false);
+    assert.equal(await invokePermission(webContents, 'media', {
+      isMainFrame: false, requestingUrl: shellUrl, securityOrigin: 'file:///', mediaTypes: []
+    }), false);
+    assert.equal(await invokePermission({ getURL: () => shellUrl }, 'media', {
+      isMainFrame: true, requestingUrl: shellUrl, securityOrigin: 'file:///', mediaTypes: []
+    }), false);
+    assert.equal(await invokePermission({ getURL: () => shellUrl }, 'display-capture', {
+      isMainFrame: true, requestingUrl: shellUrl
+    }), false);
+
+    clearMediaSession(mediaSession);
+    assert.equal(displayHandler, null);
+    assert.equal(permissionRequestHandler, null);
+  });
+  test('application routes capture and Settings shortcuts through the renderer', async () => {
+    const registrations = new Map();
+    const shortcutEvents = [];
+    let showCount = 0;
+    const handlers = new Map();
+    const overlayController = {
+      show: () => { showCount += 1; },
+      getWindow: () => ({
+        webContents: {
+          isDestroyed: () => false,
+          send: (...args) => shortcutEvents.push(args)
+        }
+      }),
+      getState: () => ({ clickThrough: false }),
+      toggle() {},
+      setClickThrough() {},
+      destroy() {}
+    };
+    const electron = {
+      app: { quit() {} },
+      ipcMain: {
+        handle: (channel, listener) => handlers.set(channel, listener),
+        removeHandler() {}
+      },
+      globalShortcut: {
+        register: (accelerator, callback) => {
+          registrations.set(accelerator, callback);
+          return true;
+        },
+        unregister() {}
+      }
+    };
+    const application = createApplication(electron, {
+      gateway: { abortActivePiRun: () => Promise.resolve(false), executeRequest: async () => {} },
+      settingsStore: { userDataPath: path.join(os.tmpdir(), 'clueless-app-data'), getPublicSettings: () => ({}) },
+      sessionStore: {},
+      promptCatalog: {},
+      overlayController
+    });
+    assert.equal(
+      application.meetingStore.directoryPath,
+      path.join(os.tmpdir(), 'clueless-app-data', 'meetings')
+    );
+
+    await application.initialize();
+    assert.equal(application.shortcutStatus.registered, true);
+    assert.deepEqual([...registrations.keys()], Object.values(DEFAULT_SHORTCUTS));
+
+    const initialShowCount = showCount;
+    registrations.get(DEFAULT_SHORTCUTS.captureDisplay)();
+    registrations.get(DEFAULT_SHORTCUTS.captureArea)();
+    registrations.get(DEFAULT_SHORTCUTS.openSettings)();
+
+    assert.equal(showCount, initialShowCount + 3);
+    assert.deepEqual(shortcutEvents, [
+      [IPC_CHANNELS.shortcut, 'captureDisplay'],
+      [IPC_CHANNELS.shortcut, 'captureArea'],
+      [IPC_CHANNELS.shortcut, 'openSettings']
+    ]);
+    application.cleanup();
   });
 
   test('Pi gateway enforces its embedded Node runtime floor', async () => {
@@ -679,6 +1252,132 @@ describe('Scaffold Smoke Tests', () => {
     assert.equal(terminal.type, 'failed');
     assert.equal(terminal.error.code, 'PROVIDER_ERROR');
   });
+  test('Pi gateway uses the selected model and rejects one the provider does not expose', async () => {
+    const created = [];
+    const sdk = {
+      SessionManager: { inMemory: () => ({}) },
+      SettingsManager: { inMemory: () => ({}) },
+      DefaultResourceLoader: class {
+        async reload() {}
+      },
+      createAgentSession: async (options) => {
+        created.push(options.model?.id);
+        return { session: { subscribe: () => () => {}, prompt: async () => {}, dispose() {} } };
+      }
+    };
+    const runtime = {
+      getModels: () => [
+        { id: 'gpt-5.3-codex-spark', name: 'GPT-5.3 Codex Spark' },
+        { id: 'gpt-5.5', name: 'GPT-5.5' }
+      ]
+    };
+    const gateway = new PiGateway({ sdk, runtimeFactory: async () => runtime });
+    assert.deepEqual(await gateway.listModels('openai-codex'), {
+      provider: 'openai-codex',
+      available: true,
+      defaultModel: 'gpt-5.5',
+      resolvedDefaultModel: 'gpt-5.5',
+      models: [
+        { id: 'gpt-5.3-codex-spark', name: 'GPT-5.3 Codex Spark' },
+        { id: 'gpt-5.5', name: 'GPT-5.5' }
+      ]
+    });
+
+    const failed = await gateway.executeRequest({
+      requestId: 'req_model_unavailable',
+      sessionId: 'session_model',
+      source: 'text',
+      text: 'hello',
+      provider: 'openai-codex',
+      model: 'gpt-6-luna',
+      systemPrompt: 'system'
+    });
+    assert.equal(failed[failed.length - 1].type, 'failed');
+    assert.equal(failed[failed.length - 1].error.code, 'MODEL_UNAVAILABLE');
+    assert.equal(failed[failed.length - 1].error.retryable, false);
+    assert.deepEqual(created, []);
+
+    const completed = await gateway.executeRequest({
+      requestId: 'req_model_selected',
+      sessionId: 'session_model',
+      source: 'text',
+      text: 'hello',
+      provider: 'openai-codex',
+      model: 'gpt-5.5',
+      systemPrompt: 'system'
+    });
+    assert.equal(completed[completed.length - 1].type, 'completed');
+    assert.deepEqual(created, ['gpt-5.5']);
+  });
+
+  test('Pi gateway refreshes the provider catalog and filters non-chat entries', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clueless-catalog-'));
+    const agentDir = path.join(root, 'agent');
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, 'auth.json'), JSON.stringify({
+      'openai-codex': { type: 'oauth', access: 'access-token', refresh: 'refresh-token', expires: Date.now() + 3600_000, accountId: 'account' }
+    }));
+    const served = [];
+    const server = http.createServer((request, response) => {
+      served.push(request.url);
+      response.writeHead(200, {
+        'content-type': 'application/json',
+        'last-modified': new Date().toUTCString(),
+        etag: '"catalog-1"'
+      });
+      response.end(JSON.stringify({
+        'gpt-6-luna': { id: 'gpt-6-luna', name: 'GPT-6 Luna', api: 'openai-codex-responses', provider: 'openai-codex', type: 'chat', input: ['text'] },
+        'gpt-realtime-2.1': { id: 'gpt-realtime-2.1', name: 'GPT Realtime', api: 'openai-codex-responses', provider: 'openai-codex', type: 'chat', input: ['text'] }
+      }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const gateway = new PiGateway({
+        agentDir,
+        catalogDir: path.join(root, 'cache'),
+        catalogBaseUrl: `http://127.0.0.1:${server.address().port}`,
+        modelRefreshTimeoutMs: 5000
+      });
+      const catalog = await gateway.listModels('openai-codex');
+      assert.equal(catalog.available, true);
+      assert.deepEqual(served, ['/api/models/providers/openai-codex']);
+      assert.ok(catalog.models.some((model) => model.id === 'gpt-6-luna'));
+      assert.equal(catalog.models.some((model) => model.id === 'gpt-realtime-2.1'), false);
+      assert.ok(Array.isArray(catalog.models));
+      assert.equal(new Set(catalog.models.map((model) => model.id)).size, catalog.models.length);
+
+      const runtime = await gateway.getRuntime(await gateway.loadSdk());
+      assert.equal(gateway.resolveModel(runtime, 'openai-codex', 'gpt-6-luna').id, 'gpt-6-luna');
+      assert.throws(() => gateway.resolveModel(runtime, 'openai-codex', 'gpt-7-luna'), /not available for provider/);
+
+      await gateway.listModels('openai-codex');
+      assert.deepEqual(served, ['/api/models/providers/openai-codex']);
+    } finally {
+      server.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('Pi gateway keeps non-chat bundled catalog entries out of the settings picker', async () => {
+    const catalogDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clueless-catalog-offline-'));
+    try {
+      const gateway = new PiGateway({ catalogDir, allowModelNetwork: false });
+      const openai = await gateway.listModels('openai');
+      assert.ok(openai.models.some((model) => model.id === 'gpt-4o'));
+      assert.equal(openai.models.some((model) => model.id === 'gpt-realtime-2.1'), false);
+
+      const gemini = await gateway.listModels('gemini');
+      assert.ok(gemini.models.length > 0);
+      assert.equal(gemini.models.some((model) => /live|image|computer-use/.test(model.id)), false);
+
+      const deepseek = await gateway.listModels('deepseek');
+      assert.deepEqual(deepseek.models.map((model) => model.id), ['deepseek-v4-flash', 'deepseek-v4-pro']);
+      assert.equal(deepseek.resolvedDefaultModel, 'deepseek-v4-pro');
+    } finally {
+      fs.rmSync(catalogDir, { recursive: true, force: true });
+    }
+  });
+
   test('Pi gateway preserves the newer run during same-id preemption', async () => {
     const sessions = [];
     const sdk = {
@@ -724,5 +1423,254 @@ describe('Scaffold Smoke Tests', () => {
     assert.equal(await gateway.abort('req_same'), true);
     const secondEvents = await secondPromise;
     assert.equal(secondEvents[secondEvents.length - 1].type, 'cancelled');
+  });
+
+  test('SettingsStore and getAuthStatus detect Gemini keys from Pi auth.json and env vars without leaking secrets', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'clueless-gemini-auth-'));
+    try {
+      const piDir = path.join(directory, 'pi-agent');
+      fs.mkdirSync(piDir, { recursive: true });
+
+      const fromGoogleEnv = getAuthStatus('gemini', {
+        env: { GOOGLE_API_KEY: 'AIzaSyGoogleEnvKey4321' },
+        piAuthPath: piDir
+      });
+      assert.deepEqual(fromGoogleEnv, {
+        configured: true,
+        source: 'env',
+        maskedSuffix: '...4321',
+        stored: false
+      });
+
+      const fromGeminiEnv = getAuthStatus('gemini', {
+        env: { GEMINI_API_KEY: 'AIzaSyGeminiEnvKey8765', GOOGLE_API_KEY: 'AIzaSyGoogleEnvKey4321' },
+        piAuthPath: piDir
+      });
+      assert.deepEqual(fromGeminiEnv, {
+        configured: true,
+        source: 'env',
+        maskedSuffix: '...8765',
+        stored: false
+      });
+
+      fs.writeFileSync(path.join(piDir, 'auth.json'), JSON.stringify({
+        google: { type: 'api_key', key: 'AIzaSyStoredPiAuth9999' }
+      }));
+      const store = new SettingsStore({
+        userDataPath: directory,
+        env: { GOOGLE_API_KEY: 'AIzaSyGoogleEnvKey4321' },
+        piAuthPath: piDir
+      });
+      const auth = store.getProviderAuth('gemini');
+      assert.deepEqual(auth, {
+        configured: true,
+        source: 'pi-auth',
+        maskedSuffix: '...9999',
+        stored: true
+      });
+      assert.doesNotMatch(JSON.stringify(auth), /AIzaSyStoredPiAuth9999/);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test('PiGateway saves and clears Gemini API keys in Pi auth.json and rejects invalid providers or keys', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clueless-gemini-key-'));
+    const agentDir = path.join(root, 'agent');
+    try {
+      const gateway = new PiGateway({
+        agentDir,
+        catalogDir: path.join(root, 'cache'),
+        allowModelNetwork: false,
+        env: {}
+      });
+      await assert.rejects(
+        gateway.saveProviderApiKey('openai-codex', 'test-key-1234'),
+        (error) => error.code === 'PROVIDER_AUTH_UNSUPPORTED'
+      );
+      await assert.rejects(
+        gateway.saveProviderApiKey('gemini', '   '),
+        (error) => error.code === 'INVALID_API_KEY'
+      );
+      await assert.rejects(
+        gateway.saveProviderApiKey('gemini', 'key with spaces'),
+        (error) => error.code === 'INVALID_API_KEY'
+      );
+
+      const saved = await gateway.saveProviderApiKey('gemini', 'AIzaSySavedKey5678');
+      assert.deepEqual(saved, {
+        provider: 'gemini',
+        configured: true,
+        source: 'pi-auth',
+        maskedSuffix: '...5678',
+        stored: true
+      });
+      assert.doesNotMatch(JSON.stringify(saved), /AIzaSySavedKey5678/);
+
+      const storedAuth = JSON.parse(fs.readFileSync(path.join(agentDir, 'auth.json'), 'utf8'));
+      assert.deepEqual(storedAuth.google, { type: 'api_key', key: 'AIzaSySavedKey5678' });
+
+      const cleared = await gateway.clearProviderApiKey('gemini');
+      assert.deepEqual(cleared, { provider: 'gemini', cleared: true });
+      const afterClear = JSON.parse(fs.readFileSync(path.join(agentDir, 'auth.json'), 'utf8'));
+      assert.equal(afterClear.google, undefined);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('PiGateway uses GOOGLE_API_KEY fallback and discovers live Gemini generateContent models via header auth', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clueless-gemini-live-'));
+    const agentDir = path.join(root, 'agent');
+    const previousGeminiKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    const seenRequests = [];
+    const server = http.createServer((request, response) => {
+      seenRequests.push({
+        url: request.url,
+        apiKeyHeader: request.headers['x-goog-api-key']
+      });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        models: [
+          {
+            name: 'models/gemini-2.5-pro',
+            displayName: 'Gemini 2.5 Pro',
+            inputTokenLimit: 1048576,
+            outputTokenLimit: 65536,
+            supportedGenerationMethods: ['generateContent', 'countTokens']
+          },
+          {
+            name: 'models/gemini-2.5-flash-live-test',
+            displayName: 'Gemini 2.5 Flash Live',
+            supportedGenerationMethods: ['generateContent']
+          },
+          {
+            name: 'models/gemini-4.0-flash-exp',
+            displayName: 'Gemini 4.0 Flash Experimental',
+            inputTokenLimit: 2097152,
+            outputTokenLimit: 65536,
+            supportedGenerationMethods: ['generateContent']
+          },
+          {
+            name: 'models/text-embedding-004',
+            displayName: 'Text Embedding 004',
+            supportedGenerationMethods: ['embedContent']
+          },
+          {
+            name: 'models/imagen-3.0-generate-002',
+            displayName: 'Imagen 3',
+            supportedGenerationMethods: ['generateContent']
+          },
+          {
+            name: 'models/deep-research-preview-04-2026',
+            displayName: 'Deep Research',
+            supportedGenerationMethods: ['generateContent']
+          },
+          {
+            name: 'models/gemini-robotics-er-1.6-preview',
+            displayName: 'Gemini Robotics',
+            supportedGenerationMethods: ['generateContent']
+          }
+        ]
+      }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const baseUrl = `http://127.0.0.1:${server.address().port}/v1beta`;
+      const gateway = new PiGateway({
+        agentDir,
+        catalogDir: path.join(root, 'cache'),
+        catalogBaseUrl: `http://127.0.0.1:${server.address().port}`,
+        geminiApiBaseUrl: baseUrl,
+        env: { GOOGLE_API_KEY: 'AIzaSyFallbackGoogleKey1111' },
+        modelRefreshTimeoutMs: 5000
+      });
+      const catalog = await gateway.listModels('gemini');
+      assert.equal(catalog.available, true);
+      assert.deepEqual(catalog.models.map((model) => model.id), ['gemini-2.5-pro', 'gemini-4.0-flash-exp']);
+      assert.equal(catalog.resolvedDefaultModel, 'gemini-2.5-pro');
+
+      const geminiApiCalls = seenRequests.filter((entry) => entry.url.startsWith('/v1beta/models'));
+      assert.equal(geminiApiCalls.length, 1);
+      assert.equal(geminiApiCalls[0].apiKeyHeader, 'AIzaSyFallbackGoogleKey1111');
+      assert.doesNotMatch(geminiApiCalls[0].url, /AIzaSyFallbackGoogleKey1111/);
+
+      const runtime = await gateway.getRuntime(await gateway.loadSdk());
+      const discovered = gateway.resolveModel(runtime, 'gemini', 'gemini-4.0-flash-exp');
+      assert.equal(discovered.id, 'gemini-4.0-flash-exp');
+      assert.equal(discovered.api, 'google-generative-ai');
+      assert.equal(discovered.contextWindow, 2097152);
+    } finally {
+      if (previousGeminiKey !== undefined) process.env.GEMINI_API_KEY = previousGeminiKey;
+      server.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('IPC provider auth handlers validate inputs and return masked status only', async () => {
+    const handlers = new Map();
+    const ipcMain = {
+      handle(channel, listener) { handlers.set(channel, listener); },
+      removeHandler(channel) { handlers.delete(channel); }
+    };
+    let storedKey = null;
+    const unregister = registerIpcHandlers({
+      ipcMain,
+      app: { quit() {} },
+      gateway: {
+        executeRequest: async () => [],
+        abortActivePiRun: async () => false,
+        saveProviderApiKey: async (_provider, key) => { storedKey = key; return { configured: true }; },
+        clearProviderApiKey: async () => { storedKey = null; return { cleared: true }; }
+      },
+      captureService: {},
+      settingsStore: {
+        getPublicSettings: () => ({ provider: 'gemini', model: 'default', skill: 'general', language: 'auto' }),
+        getProviderAuth: (provider) => provider === 'gemini' && storedKey
+          ? { configured: true, source: 'pi-auth', maskedSuffix: `...${storedKey.slice(-4)}`, stored: true }
+          : { configured: false, source: 'none', maskedSuffix: null, stored: false }
+      },
+      sessionStore: { appendEvent() {}, getHistory: () => [], clearSession: () => true },
+      promptCatalog: { getSkillPrompt: () => 'system' }
+    });
+    try {
+      const before = await handlers.get(IPC_CHANNELS.getProviderAuth)(null, { provider: 'gemini' });
+      assert.deepEqual(before, {
+        provider: 'gemini',
+        auth: { configured: false, source: 'none', maskedSuffix: null, stored: false }
+      });
+
+      await assert.rejects(
+        handlers.get(IPC_CHANNELS.getProviderAuth)(null, { provider: 'unknown' }),
+        (error) => error.code === 'PROVIDER_UNSUPPORTED'
+      );
+      await assert.rejects(
+        handlers.get(IPC_CHANNELS.saveProviderApiKey)(null, { provider: 'openai-codex', apiKey: 'secret-1234' }),
+        (error) => error.code === 'PROVIDER_AUTH_UNSUPPORTED'
+      );
+      await assert.rejects(
+        handlers.get(IPC_CHANNELS.saveProviderApiKey)(null, { provider: 'gemini', apiKey: '   ' }),
+        (error) => error.code === 'INVALID_API_KEY'
+      );
+
+      const saved = await handlers.get(IPC_CHANNELS.saveProviderApiKey)(null, {
+        provider: 'gemini',
+        apiKey: 'AIzaSyIpcTestKey2468'
+      });
+      assert.deepEqual(saved, {
+        provider: 'gemini',
+        auth: { configured: true, source: 'pi-auth', maskedSuffix: '...2468', stored: true }
+      });
+      assert.doesNotMatch(JSON.stringify(saved), /AIzaSyIpcTestKey2468/);
+
+      const cleared = await handlers.get(IPC_CHANNELS.clearProviderApiKey)(null, { provider: 'gemini' });
+      assert.deepEqual(cleared, {
+        provider: 'gemini',
+        auth: { configured: false, source: 'none', maskedSuffix: null, stored: false }
+      });
+    } finally {
+      unregister();
+    }
   });
 });

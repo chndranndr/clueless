@@ -7,7 +7,6 @@ function setup() {
     '.harness',
     'docs',
     'prompts',
-    'renderer/components',
     'renderer/styles',
     'src/main',
     'src/services',

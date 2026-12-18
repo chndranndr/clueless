@@ -3,8 +3,17 @@ const os = require('node:os');
 const path = require('node:path');
 
 const PROVIDERS = Object.freeze(['openai-codex', 'openai', 'deepseek', 'gemini']);
+const API_KEY_PROVIDERS = Object.freeze(['openai', 'deepseek', 'gemini']);
+const PI_PROVIDER_IDS = Object.freeze({
+  'openai-codex': 'openai-codex',
+  openai: 'openai',
+  deepseek: 'deepseek',
+  gemini: 'google'
+});
+const MEETING_TRANSCRIPTION_PROVIDERS = Object.freeze(['openai', 'gemini', 'sherpa']);
 const DEFAULT_SETTINGS = Object.freeze({
   provider: 'openai-codex',
+  meetingTranscriptionProvider: 'openai',
   model: 'default',
   skill: 'general',
   language: 'auto',
@@ -18,7 +27,7 @@ const ENV_KEYS = Object.freeze({
   openai: ['OPENAI_API_KEY'],
   'openai-codex': ['CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'],
   deepseek: ['DEEPSEEK_API_KEY'],
-  gemini: ['GEMINI_API_KEY']
+  gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY']
 });
 
 function resolveUserDataPath(explicitPath) {
@@ -49,6 +58,9 @@ function validatePatch(patch) {
   if (patch.provider !== undefined && !PROVIDERS.includes(patch.provider)) {
     throw new Error(`Invalid provider: ${patch.provider}`);
   }
+  if (patch.meetingTranscriptionProvider !== undefined && !MEETING_TRANSCRIPTION_PROVIDERS.includes(patch.meetingTranscriptionProvider)) {
+    throw new Error(`Invalid meeting transcription provider: ${patch.meetingTranscriptionProvider}`);
+  }
   for (const key of ['model', 'skill', 'language']) {
     if (patch[key] !== undefined && (typeof patch[key] !== 'string' || patch[key].trim() === '')) {
       throw new Error(`Setting ${key} must be a non-empty string`);
@@ -70,19 +82,46 @@ function readEnvCredential(provider, env) {
   return null;
 }
 
+function resolvePiAuthFilePath(piAuthPath) {
+  if (typeof piAuthPath === 'string' && /\.json$/i.test(piAuthPath)) {
+    return piAuthPath;
+  }
+  return path.join(piAuthPath, 'auth.json');
+}
+
+function readPiAuthEntry(provider, piAuthPath) {
+  const piProvider = PI_PROVIDER_IDS[provider];
+  if (!piProvider || !piAuthPath) return null;
+  try {
+    const raw = fs.readFileSync(resolvePiAuthFilePath(piAuthPath), 'utf8');
+    const parsed = JSON.parse(raw);
+    const entry = parsed?.[piProvider];
+    return entry && typeof entry === 'object' ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
 function getAuthStatus(provider, options = {}) {
   const env = options.env || process.env;
   const piAuthPath = options.piAuthPath || path.join(os.homedir(), '.pi', 'agent');
+  const storedEntry = readPiAuthEntry(provider, piAuthPath);
+  if (storedEntry?.type === 'api_key' && typeof storedEntry.key === 'string' && storedEntry.key.trim()) {
+    return { configured: true, source: 'pi-auth', maskedSuffix: `...${storedEntry.key.trim().slice(-4)}`, stored: true };
+  }
+  if (storedEntry?.type === 'oauth') {
+    return { configured: true, source: 'pi-login', maskedSuffix: '...login', stored: true };
+  }
   if (provider === 'openai-codex' && fs.existsSync(piAuthPath)) {
-    return { configured: true, source: 'pi-login', maskedSuffix: '...login' };
+    return { configured: true, source: 'pi-login', maskedSuffix: '...login', stored: false };
   }
 
   const credential = readEnvCredential(provider, env);
   if (credential) {
-    return { configured: true, source: 'env', maskedSuffix: `...${credential.slice(-4)}` };
+    return { configured: true, source: 'env', maskedSuffix: `...${credential.slice(-4)}`, stored: false };
   }
 
-  return { configured: false, source: 'none', maskedSuffix: null };
+  return { configured: false, source: 'none', maskedSuffix: null, stored: false };
 }
 
 class SettingsStore {
@@ -120,6 +159,10 @@ class SettingsStore {
     };
   }
 
+  getProviderAuth(provider) {
+    return getAuthStatus(provider || this.settings.provider, this.authOptions);
+  }
+
   saveSettings(patch) {
     validatePatch(patch);
     const next = { ...this.settings, ...patch };
@@ -140,8 +183,11 @@ class SettingsStore {
 }
 
 module.exports = {
+  API_KEY_PROVIDERS,
   DEFAULT_SETTINGS,
   ENV_KEYS,
+  MEETING_TRANSCRIPTION_PROVIDERS,
+  PI_PROVIDER_IDS,
   PROVIDERS,
   SettingsStore,
   getAuthStatus,

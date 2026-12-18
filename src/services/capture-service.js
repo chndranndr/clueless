@@ -244,8 +244,10 @@ class CaptureService {
       }
     });
     if (this.contentProtection && typeof win.setContentProtection === 'function') win.setContentProtection(true);
+    if (typeof win.setAlwaysOnTop === 'function') win.setAlwaysOnTop(true, 'screen-saver');
     win.show?.();
     win.focus?.();
+    if (typeof win.moveTop === 'function') win.moveTop();
     return new Promise((resolve) => {
       let settled = false;
       const finish = (selection) => {

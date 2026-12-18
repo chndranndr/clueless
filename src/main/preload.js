@@ -4,13 +4,28 @@ const IPC_CHANNELS = Object.freeze({
   captureArea: 'clueless:capture-area',
   abort: 'clueless:abort',
   getSettings: 'clueless:get-settings',
+  getModels: 'clueless:get-models',
+  getProviderAuth: 'clueless:get-provider-auth',
+  saveProviderApiKey: 'clueless:save-provider-api-key',
+  clearProviderApiKey: 'clueless:clear-provider-api-key',
   saveSettings: 'clueless:save-settings',
   clearSession: 'clueless:clear-session',
   getCapabilities: 'clueless:get-capabilities',
   setClickThrough: 'clueless:set-click-through',
   event: 'clueless:event',
   state: 'clueless:state',
-  shortcut: 'clueless:shortcut'
+  shortcut: 'clueless:shortcut',
+  quit: 'clueless:quit',
+  meetingStatus: 'clueless:meeting-status',
+  startMeeting: 'clueless:meeting-start',
+  beginMeetingCapture: 'clueless:meeting-begin-capture',
+  appendMeetingAudio: 'clueless:meeting-audio',
+  stopMeeting: 'clueless:meeting-stop',
+  cancelMeeting: 'clueless:meeting-cancel',
+  exportMeeting: 'clueless:meeting-export',
+  downloadSherpaModel: 'clueless:meeting-download-sherpa-model',
+  meetingEvent: 'clueless:meeting-event',
+  meetingCaptureDiagnostic: 'clueless:meeting-capture-diagnostic'
 });
 
 function createBridge(ipcRenderer) {
@@ -28,13 +43,28 @@ function createBridge(ipcRenderer) {
     captureArea: (options = {}) => invoke(IPC_CHANNELS.captureArea, options),
     abort: (requestId) => invoke(IPC_CHANNELS.abort, requestId ? { requestId } : {}),
     getSettings: () => invoke(IPC_CHANNELS.getSettings),
+    getModels: (options = {}) => invoke(IPC_CHANNELS.getModels, options.provider ? { provider: options.provider } : {}),
+    getProviderAuth: (options = {}) => invoke(IPC_CHANNELS.getProviderAuth, options.provider ? { provider: options.provider } : {}),
+    saveProviderApiKey: ({ provider, apiKey }) => invoke(IPC_CHANNELS.saveProviderApiKey, { provider, apiKey }),
+    clearProviderApiKey: ({ provider }) => invoke(IPC_CHANNELS.clearProviderApiKey, { provider }),
     saveSettings: (patch) => invoke(IPC_CHANNELS.saveSettings, patch),
     clearSession: (sessionId) => invoke(IPC_CHANNELS.clearSession, { sessionId }),
     getCapabilities: () => invoke(IPC_CHANNELS.getCapabilities),
     setClickThrough: (enabled) => invoke(IPC_CHANNELS.setClickThrough, { enabled }),
+    getMeetingStatus: () => invoke(IPC_CHANNELS.meetingStatus),
+    startMeeting: ({ source }) => invoke(IPC_CHANNELS.startMeeting, { source }),
+    beginMeetingCapture: ({ meetingId }) => invoke(IPC_CHANNELS.beginMeetingCapture, { meetingId }),
+    appendMeetingAudio: ({ meetingId, pcm }) => invoke(IPC_CHANNELS.appendMeetingAudio, { meetingId, pcm }),
+    stopMeeting: ({ meetingId }) => invoke(IPC_CHANNELS.stopMeeting, { meetingId }),
+    cancelMeeting: ({ meetingId }) => invoke(IPC_CHANNELS.cancelMeeting, { meetingId }),
+    downloadSherpaModel: () => invoke(IPC_CHANNELS.downloadSherpaModel),
+    exportMeeting: ({ meetingId }) => invoke(IPC_CHANNELS.exportMeeting, { meetingId }),
+    reportMeetingCaptureDiagnostic: (diagnostic) => invoke(IPC_CHANNELS.meetingCaptureDiagnostic, diagnostic),
+    quit: () => invoke(IPC_CHANNELS.quit),
     onEvent: (callback) => subscribe(IPC_CHANNELS.event, callback),
     onStateChange: (callback) => subscribe(IPC_CHANNELS.state, callback),
-    onShortcut: (callback) => subscribe(IPC_CHANNELS.shortcut, callback)
+    onShortcut: (callback) => subscribe(IPC_CHANNELS.shortcut, callback),
+    onMeetingEvent: (callback) => subscribe(IPC_CHANNELS.meetingEvent, callback)
   });
 }
 

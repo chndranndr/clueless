@@ -1,6 +1,6 @@
 'use strict';
 
-const DEFAULT_BOUNDS = Object.freeze({ x: 0, y: 0, width: 440, height: 620 });
+const DEFAULT_BOUNDS = Object.freeze({ x: 0, y: 0, width: 480, height: 640 });
 
 function numberOr(value, fallback) {
   return Number.isFinite(value) ? value : fallback;
@@ -117,6 +117,8 @@ class OverlayController {
     const windowOptions = {
       width: DEFAULT_BOUNDS.width,
       height: DEFAULT_BOUNDS.height,
+      minWidth: 420,
+      minHeight: 500,
       frame: false,
       transparent: true,
       alwaysOnTop: this.state.alwaysOnTop,
@@ -178,7 +180,10 @@ class OverlayController {
   }
   reconcile() {
     if (!this.window) return;
-    if (typeof this.window.setAlwaysOnTop === 'function') this.window.setAlwaysOnTop(this.state.alwaysOnTop);
+    if (typeof this.window.setAlwaysOnTop === 'function') {
+      if (this.state.alwaysOnTop) this.window.setAlwaysOnTop(true, 'screen-saver');
+      else this.window.setAlwaysOnTop(false);
+    }
     if (typeof this.window.setContentProtection === 'function') {
       try {
         this.window.setContentProtection(this.state.contentProtection);
@@ -190,6 +195,10 @@ class OverlayController {
       this.window.setIgnoreMouseEvents(this.state.clickThrough, { forward: true });
     }
   }
+  reassertTop() {
+    if (!this.window || !this.state.alwaysOnTop) return;
+    if (typeof this.window.moveTop === 'function') this.window.moveTop();
+  }
 
   show() {
     const window = this.create();
@@ -197,6 +206,7 @@ class OverlayController {
     this.reconcile();
     if (this.state.displayFollow) this.moveToActiveDisplay();
     if (typeof window.show === 'function') window.show();
+    this.reassertTop();
     this.state.visible = true;
     return window;
   }
@@ -245,7 +255,10 @@ class OverlayController {
   }
 
   reconcileAfterCreate() {
-    if (this.window) this.reconcile();
+    if (this.window) {
+      this.reconcile();
+      this.reassertTop();
+    }
     return this.getState();
   }
 

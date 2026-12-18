@@ -1,15 +1,89 @@
 const os = require('node:os');
 const path = require('node:path');
 const { validateEvent, validateRequest } = require('../shared/contracts');
+const { resolveUserDataPath } = require('./settings-store');
 
 const PROVIDER_MAP = Object.freeze({
   'openai-codex': Object.freeze({ piProvider: 'openai-codex', env: ['CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'], defaultModel: 'gpt-5.5' }),
   openai: Object.freeze({ piProvider: 'openai', env: ['OPENAI_API_KEY'], defaultModel: 'gpt-5.5' }),
   deepseek: Object.freeze({ piProvider: 'deepseek', env: ['DEEPSEEK_API_KEY'], defaultModel: 'deepseek-v4-pro' }),
-  gemini: Object.freeze({ piProvider: 'google', env: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'], defaultModel: 'gemini-3.1-pro-preview' })
+  gemini: Object.freeze({
+    piProvider: 'google',
+    env: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+    defaultModel: 'gemini-3.1-pro-preview',
+    preferredDefaults: Object.freeze(['gemini-3.1-pro-preview', 'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash'])
+  })
 });
 const DEFAULT_TIMEOUT_MS = 120000;
 const MIN_PI_NODE_VERSION = Object.freeze({ major: 22, minor: 19 });
+const CATALOG_REFRESH_TIMEOUT_MS = 15000;
+const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+const GEMINI_MAX_MODEL_PAGES = 5;
+const NON_CHAT_MODEL_ID = /(?:^|[-_.])(?:realtime|live|image|imagen|veo|tts|whisper|embedding|aqa|computer-use|deep-research|robotics|audio|video|sora)(?:$|[-_.])/;
+
+/** Bundled and live catalogs carry non-chat entries (realtime, live, image) that a text session cannot run. */
+function isSelectableModel(model) {
+  if (!model || typeof model.id !== 'string' || !model.id.trim()) return false;
+  if (model.type !== undefined && model.type !== 'chat') return false;
+  if (Array.isArray(model.input) && !model.input.includes('text')) return false;
+  return !NON_CHAT_MODEL_ID.test(model.id);
+}
+
+function parseGeminiApiModels(payload) {
+  const rawModels = Array.isArray(payload?.models) ? payload.models : [];
+  const entries = [];
+  for (const entry of rawModels) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (!Array.isArray(entry.supportedGenerationMethods) || !entry.supportedGenerationMethods.includes('generateContent')) {
+      continue;
+    }
+    const id = String(entry.name || '').replace(/^models\//, '').trim();
+    if (!isSelectableModel({ id, input: ['text', 'image'] })) continue;
+    entries.push({
+      id,
+      displayName: typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName.trim() : id,
+      inputTokenLimit: Number(entry.inputTokenLimit) || 0,
+      outputTokenLimit: Number(entry.outputTokenLimit) || 0
+    });
+  }
+  return entries;
+}
+
+function mergeGeminiModels(existingModels, apiEntries, baseUrl = GEMINI_API_BASE_URL) {
+  const existingById = new Map();
+  for (const model of existingModels || []) {
+    if (model && typeof model.id === 'string' && !existingById.has(model.id)) {
+      existingById.set(model.id, model);
+    }
+  }
+  const seen = new Set();
+  const merged = [];
+  for (const entry of apiEntries || []) {
+    if (!entry || typeof entry.id !== 'string' || !entry.id.trim() || seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    const existing = existingById.get(entry.id);
+    if (existing) {
+      merged.push({
+        ...existing,
+        name: existing.name || entry.displayName || entry.id
+      });
+    } else {
+      merged.push({
+        id: entry.id,
+        name: entry.displayName || entry.id,
+        api: 'google-generative-ai',
+        provider: 'google',
+        baseUrl,
+        reasoning: /gemini-(?:2\.5|3|4)|thinking/i.test(entry.id),
+        input: ['text', 'image'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: entry.inputTokenLimit > 0 ? entry.inputTokenLimit : 1048576,
+        maxTokens: entry.outputTokenLimit > 0 ? entry.outputTokenLimit : 65536
+      });
+    }
+  }
+  return merged;
+}
 
 function isSupportedPiRuntime(version = process.versions.node) {
   const match = /^(\d+)\.(\d+)/.exec(String(version));
@@ -99,9 +173,24 @@ class PiGateway {
   constructor(options = {}) {
     this.options = options;
     this.sdk = options.sdk || null;
+    this.env = options.env || process.env;
+    this.geminiApiBaseUrl = (options.geminiApiBaseUrl || GEMINI_API_BASE_URL).replace(/\/+$/, '');
+    this.fetchImpl = options.fetch || globalThis.fetch;
     this.runtimePromise = null;
+    this.catalogRefreshes = new Map();
     this.activeRun = null;
     this.runs = new Map();
+    this.idleWaiters = new Set();
+  }
+  waitForIdle() {
+    if (!this.activeRun) return Promise.resolve();
+    return new Promise((resolve) => this.idleWaiters.add(resolve));
+  }
+
+  notifyIdle() {
+    if (this.activeRun) return;
+    for (const resolve of this.idleWaiters) resolve();
+    this.idleWaiters.clear();
   }
 
   async loadSdk() {
@@ -116,27 +205,232 @@ class PiGateway {
         this.runtimePromise = Promise.resolve(this.options.runtimeFactory({ sdk }));
       } else {
         const agentDir = this.options.agentDir || path.join(os.homedir(), '.pi', 'agent');
+        const catalogDir = this.options.catalogDir || path.join(resolveUserDataPath(this.options.userDataPath), 'pi');
         this.runtimePromise = sdk.ModelRuntime.create({
           authPath: path.join(agentDir, 'auth.json'),
-          modelsPath: null,
-          allowModelNetwork: false
+          modelsPath: path.join(catalogDir, 'models.json'),
+          catalogBaseUrl: this.options.catalogBaseUrl,
+          allowModelNetwork: this.options.allowModelNetwork !== false,
+          refreshOnCreate: false,
+          modelRefreshTimeoutMs: this.options.modelRefreshTimeoutMs || CATALOG_REFRESH_TIMEOUT_MS
         });
       }
     }
     return this.runtimePromise;
   }
 
+  async syncProviderFallbackAuth(runtime, provider) {
+    if (provider !== 'gemini') return;
+    if (typeof runtime?.getAuth !== 'function' || typeof runtime?.setRuntimeApiKey !== 'function') return;
+    const current = await runtime.getAuth('google');
+    if (current?.auth?.apiKey) return;
+    const fallback = this.env?.GOOGLE_API_KEY;
+    if (typeof fallback === 'string' && fallback.trim()) {
+      await runtime.setRuntimeApiKey('google', fallback.trim());
+    }
+  }
+
+  async getGeminiApiKey(runtime) {
+    let resolvedRuntime = runtime;
+    if (!resolvedRuntime) {
+      try {
+        const sdk = await this.loadSdk();
+        resolvedRuntime = await this.getRuntime(sdk);
+      } catch {
+        const error = new Error('Pi could not resolve provider authentication.');
+        error.code = 'PROVIDER_AUTH';
+        error.retryable = false;
+        throw error;
+      }
+    }
+    await this.syncProviderFallbackAuth(resolvedRuntime, 'gemini');
+    const resolved = await resolvedRuntime?.getAuth?.('google');
+    const apiKey = resolved?.auth?.apiKey;
+    return typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : null;
+  }
+
+  async fetchGeminiApiModels(apiKey, timeoutMs) {
+    if (!apiKey || typeof this.fetchImpl !== 'function') return null;
+    const collected = [];
+    let pageToken = '';
+    for (let page = 0; page < GEMINI_MAX_MODEL_PAGES; page += 1) {
+      const url = new URL(`${this.geminiApiBaseUrl}/models`);
+      url.searchParams.set('pageSize', '200');
+      if (pageToken) url.searchParams.set('pageToken', pageToken);
+      try {
+        const response = await this.fetchImpl(url.toString(), {
+          headers: {
+            'x-goog-api-key': apiKey,
+            accept: 'application/json'
+          },
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!response?.ok) return null;
+        const payload = await response.json();
+        collected.push(...parseGeminiApiModels(payload));
+        pageToken = typeof payload?.nextPageToken === 'string' ? payload.nextPageToken.trim() : '';
+        if (!pageToken) break;
+      } catch {
+        return null;
+      }
+    }
+    return collected;
+  }
+
+  refreshCatalog(runtime, providerId) {
+    if (!this.catalogRefreshes) this.catalogRefreshes = new Map();
+    if (!this.catalogRefreshes.has(providerId)) {
+      const allowNetwork = this.options.allowModelNetwork !== false;
+      const timeout = this.options.modelRefreshTimeoutMs || CATALOG_REFRESH_TIMEOUT_MS;
+      const refresh = (async () => {
+        if (runtime.refresh) {
+          await Promise.resolve(runtime.refresh({ providers: [providerId], allowNetwork, signal: AbortSignal.timeout(timeout) })).catch(() => {});
+        }
+        if (
+          providerId === 'google'
+          && allowNetwork
+          && !this.env?.PI_OFFLINE
+          && typeof this.fetchImpl === 'function'
+          && typeof runtime.registerProvider === 'function'
+        ) {
+          const apiKey = await this.getGeminiApiKey(runtime).catch(() => null);
+          if (apiKey) {
+            const entries = await this.fetchGeminiApiModels(apiKey, timeout);
+            if (Array.isArray(entries) && entries.length > 0) {
+              const merged = mergeGeminiModels(runtime.getModels?.('google') || [], entries, this.geminiApiBaseUrl);
+              if (merged.length > 0) {
+                runtime.registerProvider('google', { models: merged });
+              }
+            }
+          }
+        }
+      })().catch(() => {});
+      this.catalogRefreshes.set(providerId, refresh);
+    }
+    return this.catalogRefreshes.get(providerId);
+  }
+  async getOpenAiApiKey() {
+    let providerAuth;
+    try {
+      const sdk = await this.loadSdk();
+      const runtime = await this.getRuntime(sdk);
+      providerAuth = await runtime.getAuth('openai');
+    } catch {
+      const error = new Error('Pi could not resolve provider authentication.');
+      error.code = 'PROVIDER_AUTH';
+      error.retryable = false;
+      throw error;
+    }
+    const apiKey = providerAuth?.auth?.apiKey;
+    return typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : null;
+  }
+
   resolveModel(runtime, provider, requestedModel) {
     const config = resolveProvider(provider || 'openai-codex');
-    const modelId = requestedModel && requestedModel !== 'default' ? requestedModel : config.defaultModel;
-    const exact = runtime.getModel?.(config.piProvider, modelId);
-    if (exact) return exact;
     const models = runtime.getModels?.(config.piProvider) || [];
-    return models.find((model) => model.id === modelId) || models[0];
+    const findModel = (modelId) => runtime.getModel?.(config.piProvider, modelId) || models.find((model) => model.id === modelId);
+    const requested = requestedModel && requestedModel !== 'default' ? requestedModel : '';
+    if (!requested) {
+      const candidates = [config.defaultModel, ...(config.preferredDefaults || [])].filter(Boolean);
+      for (const candidate of candidates) {
+        const match = findModel(candidate);
+        if (match) return match;
+      }
+      return models.find(isSelectableModel) || models[0];
+    }
+    const model = findModel(requested);
+    if (model) return model;
+    const error = new Error(`Model ${requested} is not available for provider ${config.piProvider}`);
+    error.code = 'MODEL_UNAVAILABLE';
+    error.retryable = false;
+    throw error;
+  }
+
+  async saveProviderApiKey(provider, apiKey) {
+    const config = resolveProvider(provider);
+    if (config.id === 'openai-codex') {
+      const error = new Error('OpenAI Codex uses Pi OAuth login rather than an API key.');
+      error.code = 'PROVIDER_AUTH_UNSUPPORTED';
+      error.retryable = false;
+      throw error;
+    }
+    const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!trimmed || trimmed.length > 512 || /[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+      const error = new Error('API key must be a non-empty value without whitespace or control characters.');
+      error.code = 'INVALID_API_KEY';
+      error.retryable = false;
+      throw error;
+    }
+    const sdk = await this.loadSdk();
+    const runtime = await this.getRuntime(sdk);
+    if (typeof runtime.removeRuntimeApiKey === 'function') {
+      await runtime.removeRuntimeApiKey(config.piProvider);
+    }
+    if (typeof runtime.login !== 'function') {
+      const error = new Error('Pi SDK credential storage is unavailable.');
+      error.code = 'PROVIDER_AUTH';
+      error.retryable = false;
+      throw error;
+    }
+    await runtime.login(config.piProvider, 'api_key', { prompt: async () => trimmed });
+    this.catalogRefreshes?.delete(config.piProvider);
+    return {
+      provider: config.id,
+      configured: true,
+      source: 'pi-auth',
+      maskedSuffix: `...${trimmed.slice(-4)}`,
+      stored: true
+    };
+  }
+
+  async clearProviderApiKey(provider) {
+    const config = resolveProvider(provider);
+    if (config.id === 'openai-codex') {
+      const error = new Error('OpenAI Codex uses Pi OAuth login rather than an API key.');
+      error.code = 'PROVIDER_AUTH_UNSUPPORTED';
+      error.retryable = false;
+      throw error;
+    }
+    const sdk = await this.loadSdk();
+    const runtime = await this.getRuntime(sdk);
+    if (typeof runtime.logout !== 'function') {
+      const error = new Error('Pi SDK credential storage is unavailable.');
+      error.code = 'PROVIDER_AUTH';
+      error.retryable = false;
+      throw error;
+    }
+    await runtime.logout(config.piProvider);
+    if (config.piProvider === 'google' && typeof runtime.unregisterProvider === 'function') {
+      runtime.unregisterProvider('google');
+    }
+    this.catalogRefreshes?.delete(config.piProvider);
+    await this.syncProviderFallbackAuth(runtime, config.id);
+    return { provider: config.id, cleared: true };
+  }
+
+  async listModels(provider) {
+    const config = resolveProvider(provider || 'openai-codex');
+    const catalog = { provider: config.id, available: false, defaultModel: config.defaultModel, resolvedDefaultModel: null, models: [] };
+    try {
+      const sdk = await this.loadSdk();
+      const runtime = await this.getRuntime(sdk);
+      await this.syncProviderFallbackAuth(runtime, config.id);
+      await this.refreshCatalog(runtime, config.piProvider);
+      catalog.models = (runtime.getModels?.(config.piProvider) || [])
+        .filter(isSelectableModel)
+        .map((model) => ({ id: model.id, name: model.name || model.id }));
+      catalog.resolvedDefaultModel = this.resolveModel(runtime, config.id, 'default')?.id || null;
+      catalog.available = true;
+    } catch {
+      // The settings picker offers the provider default only while the catalog is unavailable.
+    }
+    return catalog;
   }
 
   async createSession(request, sdk, runtime, prompt) {
     const provider = resolveProvider(request.provider || 'openai-codex');
+    await this.syncProviderFallbackAuth(runtime, provider.id);
+    await this.refreshCatalog(runtime, provider.piProvider);
     const model = this.resolveModel(runtime, provider.id, request.model);
     if (!model) {
       const error = new Error(`Model is unavailable for provider ${provider.id}`);
@@ -300,7 +594,10 @@ class PiGateway {
         // Disposal is best effort after a terminal event.
       }
       if (this.runs.get(normalizedRequest.requestId) === run) this.runs.delete(normalizedRequest.requestId);
-      if (this.activeRun === run) this.activeRun = null;
+      if (this.activeRun === run) {
+        this.activeRun = null;
+        this.notifyIdle();
+      }
     }
     return run.events;
   }
@@ -312,6 +609,7 @@ class PiGateway {
 
 module.exports = {
   DEFAULT_TIMEOUT_MS,
+  GEMINI_API_BASE_URL,
   MIN_PI_NODE_VERSION,
   PROVIDER_MAP,
   PiGateway,
@@ -319,7 +617,10 @@ module.exports = {
   buildPrompt,
   buildRestrictedSessionOptions,
   contentToText,
+  isSelectableModel,
   isSupportedPiRuntime,
+  mergeGeminiModels,
+  parseGeminiApiModels,
   resolveProvider,
   serializeGatewayError
 };

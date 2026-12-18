@@ -1,4 +1,9 @@
+const { logger } = require('../shared/logger');
+
 const { validateEvent, validateRequest } = require('../shared/contracts');
+const { validateMeetingId } = require('../services/meeting-store');
+const { API_KEY_PROVIDERS, PROVIDERS, getAuthStatus } = require('../services/settings-store');
+const { validatePcmChunk } = require('../services/transcription-service');
 
 const IPC_CHANNELS = Object.freeze({
   prompt: 'clueless:prompt',
@@ -6,13 +11,28 @@ const IPC_CHANNELS = Object.freeze({
   captureArea: 'clueless:capture-area',
   abort: 'clueless:abort',
   getSettings: 'clueless:get-settings',
+  getModels: 'clueless:get-models',
+  getProviderAuth: 'clueless:get-provider-auth',
+  saveProviderApiKey: 'clueless:save-provider-api-key',
+  clearProviderApiKey: 'clueless:clear-provider-api-key',
   saveSettings: 'clueless:save-settings',
   clearSession: 'clueless:clear-session',
   getCapabilities: 'clueless:get-capabilities',
   setClickThrough: 'clueless:set-click-through',
   event: 'clueless:event',
   state: 'clueless:state',
-  shortcut: 'clueless:shortcut'
+  shortcut: 'clueless:shortcut',
+  quit: 'clueless:quit',
+  meetingStatus: 'clueless:meeting-status',
+  startMeeting: 'clueless:meeting-start',
+  beginMeetingCapture: 'clueless:meeting-begin-capture',
+  appendMeetingAudio: 'clueless:meeting-audio',
+  stopMeeting: 'clueless:meeting-stop',
+  cancelMeeting: 'clueless:meeting-cancel',
+  exportMeeting: 'clueless:meeting-export',
+  downloadSherpaModel: 'clueless:meeting-download-sherpa-model',
+  meetingEvent: 'clueless:meeting-event',
+  meetingCaptureDiagnostic: 'clueless:meeting-capture-diagnostic'
 });
 
 function createId(prefix) {
@@ -38,22 +58,94 @@ function buildContextText(history) {
     .filter(Boolean)
     .join('\n');
 }
+function validateMeetingPayload(payload, fields) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Meeting IPC payload must be an object');
+  }
+  const keys = Object.keys(payload);
+  if (keys.length !== fields.length || keys.some((key) => !fields.includes(key))) {
+    throw new Error('Meeting IPC payload has invalid fields');
+  }
+  if (fields.includes('meetingId')) validateMeetingId(payload.meetingId);
+  if (fields.includes('pcm')) validatePcmChunk(payload.pcm);
+  return payload;
+}
+
+function validateMeetingCaptureDiagnostic(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Meeting capture diagnostic must be an object');
+  }
+  const fields = {
+    'start-click': ['stage', 'source'],
+    blocked: ['stage', 'source', 'reason'],
+    'request-start': ['stage', 'source'],
+    'request-failed': ['stage', 'source', 'errorName', 'errorMessage']
+  };
+  const expected = Object.prototype.hasOwnProperty.call(fields, payload.stage) ? fields[payload.stage] : null;
+  const keys = Reflect.ownKeys(payload);
+  if (!expected || keys.length !== expected.length || keys.some((key) => typeof key !== 'string' || !expected.includes(key))) {
+    throw new Error('Meeting capture diagnostic has invalid fields');
+  }
+  if (!['system-audio', 'microphone', 'invalid'].includes(payload.source)) {
+    throw new Error('Meeting capture diagnostic has invalid source');
+  }
+  if (payload.source === 'invalid' && !['start-click', 'blocked'].includes(payload.stage)) {
+    throw new Error('Meeting capture diagnostic has invalid source');
+  }
+  if (payload.stage === 'blocked') {
+    if (!['transcription-unconfigured', 'meeting-active', 'invalid-source'].includes(payload.reason)) {
+      throw new Error('Meeting capture diagnostic has invalid reason');
+    }
+    if (payload.reason === 'invalid-source' && payload.source !== 'invalid') {
+      throw new Error('Meeting capture diagnostic has invalid reason');
+    }
+  }
+  const diagnostic = { stage: payload.stage, source: payload.source };
+  if (payload.stage === 'blocked') diagnostic.reason = payload.reason;
+  if (payload.stage === 'request-failed') {
+    if (typeof payload.errorName !== 'string' || !/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(payload.errorName)) {
+      throw new Error('Meeting capture diagnostic has invalid error name');
+    }
+    if (typeof payload.errorMessage !== 'string' || payload.errorMessage.length > 240 || /[\u0000-\u001f\u007f]/.test(payload.errorMessage)) {
+      throw new Error('Meeting capture diagnostic has invalid error message');
+    }
+    diagnostic.errorName = payload.errorName;
+    diagnostic.errorMessage = payload.errorMessage.replace(/\b(?:(?:https?|file|ftp|wss?|data|blob|mailto|javascript|chrome-extension|devtools):[^\s]+|[a-z][a-z0-9+.-]{0,31}:\/\/[^\s]+|www\.[^\s]+)/gi, '[url]');
+  }
+  return diagnostic;
+}
+
+
+function assertMeetingSender(event, overlayController) {
+  const sender = event?.sender;
+  if (!sender || sender !== overlayController?.getWindow?.()?.webContents) {
+    throw new Error('Meeting IPC is available only to the overlay renderer');
+  }
+  return sender;
+}
 
 function registerIpcHandlers(options) {
   const {
     ipcMain,
+    app,
     gateway,
     captureService,
     settingsStore,
     sessionStore,
     promptCatalog,
     capabilitiesProvider,
-    overlayController
+    overlayController,
+    meetingService
   } = options;
-  if (!ipcMain || !gateway || !captureService || !settingsStore || !sessionStore || !promptCatalog) {
+  if (!ipcMain || !app || typeof app.quit !== 'function' || !gateway || !captureService || !settingsStore || !sessionStore || !promptCatalog) {
     throw new Error('IPC registration requires main-process services');
   }
   const handlers = new Map();
+  let meetingOwner = null;
+  const unsubscribeMeetingEvents = meetingService?.onEvent?.((payload) => {
+    if (!meetingOwner || meetingOwner.isDestroyed?.()) return;
+    meetingOwner.send(IPC_CHANNELS.meetingEvent, payload);
+  });
 
   const sendEvent = (event, payload) => {
     validateEvent(payload);
@@ -155,7 +247,95 @@ function registerIpcHandlers(options) {
 
   handle(IPC_CHANNELS.abort, async (_event, payload = {}) => ({ aborted: await gateway.abortActivePiRun(payload.requestId) }));
   handle(IPC_CHANNELS.getSettings, async () => settingsStore.getPublicSettings());
+  const listProviderModels = async (provider) => {
+    if (!PROVIDERS.includes(provider)) {
+      const error = new Error(`Unsupported provider: ${provider}`);
+      error.code = 'PROVIDER_UNSUPPORTED';
+      error.retryable = false;
+      throw error;
+    }
+    if (!gateway.listModels) return { provider, available: false, defaultModel: null, resolvedDefaultModel: null, models: [] };
+    return gateway.listModels(provider);
+  };
+  handle(IPC_CHANNELS.getModels, async (_event, payload = {}) =>
+    listProviderModels(payload.provider || settingsStore.getPublicSettings().provider));
+  const resolveProviderAuth = (provider) => (
+    typeof settingsStore.getProviderAuth === 'function'
+      ? settingsStore.getProviderAuth(provider)
+      : getAuthStatus(provider)
+  );
+  handle(IPC_CHANNELS.getProviderAuth, async (_event, payload = {}) => {
+    const provider = payload?.provider || settingsStore.getPublicSettings().provider;
+    if (!PROVIDERS.includes(provider)) {
+      const error = new Error(`Unsupported provider: ${provider}`);
+      error.code = 'PROVIDER_UNSUPPORTED';
+      error.retryable = false;
+      throw error;
+    }
+    return { provider, auth: resolveProviderAuth(provider) };
+  });
+  handle(IPC_CHANNELS.saveProviderApiKey, async (_event, payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      const error = new Error('Provider API key payload must be an object.');
+      error.code = 'INVALID_API_KEY';
+      error.retryable = false;
+      throw error;
+    }
+    const provider = payload.provider;
+    if (!API_KEY_PROVIDERS.includes(provider)) {
+      const error = new Error(`Provider ${provider} does not accept an API key.`);
+      error.code = 'PROVIDER_AUTH_UNSUPPORTED';
+      error.retryable = false;
+      throw error;
+    }
+    if (typeof payload.apiKey !== 'string' || !payload.apiKey.trim()) {
+      const error = new Error('API key must be a non-empty string.');
+      error.code = 'INVALID_API_KEY';
+      error.retryable = false;
+      throw error;
+    }
+    if (typeof gateway.saveProviderApiKey !== 'function') {
+      const error = new Error('Provider API key storage is unavailable.');
+      error.code = 'PROVIDER_AUTH';
+      error.retryable = false;
+      throw error;
+    }
+    await gateway.saveProviderApiKey(provider, payload.apiKey);
+    return { provider, auth: resolveProviderAuth(provider) };
+  });
+  handle(IPC_CHANNELS.clearProviderApiKey, async (_event, payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      const error = new Error('Provider API key payload must be an object.');
+      error.code = 'INVALID_API_KEY';
+      error.retryable = false;
+      throw error;
+    }
+    const provider = payload.provider;
+    if (!API_KEY_PROVIDERS.includes(provider)) {
+      const error = new Error(`Provider ${provider} does not accept an API key.`);
+      error.code = 'PROVIDER_AUTH_UNSUPPORTED';
+      error.retryable = false;
+      throw error;
+    }
+    if (typeof gateway.clearProviderApiKey !== 'function') {
+      const error = new Error('Provider API key storage is unavailable.');
+      error.code = 'PROVIDER_AUTH';
+      error.retryable = false;
+      throw error;
+    }
+    await gateway.clearProviderApiKey(provider);
+    return { provider, auth: resolveProviderAuth(provider) };
+  });
   handle(IPC_CHANNELS.saveSettings, async (_event, patch) => {
+    if (patch?.model && patch.model !== 'default') {
+      const catalog = await listProviderModels(patch.provider || settingsStore.getPublicSettings().provider);
+      if (catalog.available && !catalog.models.some((model) => model.id === patch.model)) {
+        const error = new Error(`Model ${patch.model} is not available for provider ${catalog.provider}. Pick one of the listed models.`);
+        error.code = 'MODEL_UNAVAILABLE';
+        error.retryable = false;
+        throw error;
+      }
+    }
     const settings = settingsStore.saveSettings(patch);
     overlayController?.applySettings?.(settings);
     return settings;
@@ -167,10 +347,43 @@ function registerIpcHandlers(options) {
     return { sessionId: payload.sessionId, cleared };
   });
   handle(IPC_CHANNELS.getCapabilities, async () => capabilitiesProvider?.() || {});
+  handle(IPC_CHANNELS.quit, async () => {
+    app.quit();
+    return { quitting: true };
+  });
+  if (meetingService) {
+    const meetingInvoke = (channel, fields, operation) => handle(channel, async (event, payload) => {
+      const sender = assertMeetingSender(event, overlayController);
+      if (!fields.length && payload !== undefined) throw new Error('Meeting IPC payload is not accepted');
+      const validated = fields.length ? validateMeetingPayload(payload, fields) : {};
+      if (channel === IPC_CHANNELS.downloadSherpaModel) meetingOwner = sender;
+      const result = await operation(validated);
+      if (channel === IPC_CHANNELS.startMeeting) meetingOwner = sender;
+      if (channel === IPC_CHANNELS.cancelMeeting) meetingOwner = null;
+      return result;
+    });
+    meetingInvoke(IPC_CHANNELS.meetingStatus, [], () => meetingService.getStatus());
+    meetingInvoke(IPC_CHANNELS.downloadSherpaModel, [], () => meetingService.downloadSherpaModel(
+      (progress) => meetingService.emit({ type: 'model-download-progress', ...progress })
+    ));
+    meetingInvoke(IPC_CHANNELS.startMeeting, ['source'], (payload) => meetingService.startMeeting(payload));
+    meetingInvoke(IPC_CHANNELS.beginMeetingCapture, ['meetingId'], (payload) => meetingService.beginMeetingCapture(payload));
+    meetingInvoke(IPC_CHANNELS.appendMeetingAudio, ['meetingId', 'pcm'], (payload) => meetingService.appendMeetingAudio(payload));
+    meetingInvoke(IPC_CHANNELS.stopMeeting, ['meetingId'], (payload) => meetingService.stopMeeting(payload));
+    meetingInvoke(IPC_CHANNELS.cancelMeeting, ['meetingId'], (payload) => meetingService.cancelMeeting(payload));
+    meetingInvoke(IPC_CHANNELS.exportMeeting, ['meetingId'], (payload) => meetingService.exportMeeting(payload));
+    handle(IPC_CHANNELS.meetingCaptureDiagnostic, (event, payload) => {
+      assertMeetingSender(event, overlayController);
+      logger.info('meeting_capture_diagnostic', validateMeetingCaptureDiagnostic(payload));
+      return { reported: true };
+    });
+  }
 
   return () => {
     for (const channel of handlers.keys()) ipcMain.removeHandler?.(channel);
     handlers.clear();
+    unsubscribeMeetingEvents?.();
+    meetingOwner = null;
   };
 }
 
@@ -179,5 +392,7 @@ module.exports = {
   buildContextText,
   createId,
   registerIpcHandlers,
+  assertMeetingSender,
+  validateMeetingPayload,
   safeError
 };

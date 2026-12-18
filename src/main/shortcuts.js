@@ -3,7 +3,8 @@
 const DEFAULT_SHORTCUTS = Object.freeze({
   toggle: 'CommandOrControl+Shift+Space',
   captureDisplay: 'CommandOrControl+Shift+C',
-  captureArea: 'CommandOrControl+Shift+A'
+  captureArea: 'CommandOrControl+Shift+A',
+  openSettings: 'CommandOrControl+Shift+,'
 });
 
 const ARROW_KEYS = /^(?:arrow)?(?:up|down|left|right)$/i;

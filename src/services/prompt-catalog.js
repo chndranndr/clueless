@@ -1,8 +1,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const BUILT_IN_SKILLS = Object.freeze(['general', 'code-review', 'dsa', 'system-design', 'explain']);
-const LANGUAGE_SKILLS = new Set(['code-review', 'dsa', 'system-design']);
+const BUILT_IN_SKILLS = Object.freeze(['general', 'code-review', 'dsa', 'coding-test', 'system-design', 'explain']);
+const LANGUAGE_SKILLS = new Set(['code-review', 'dsa', 'coding-test', 'system-design']);
 
 function validateSkillId(skillId) {
   if (typeof skillId !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skillId)) {

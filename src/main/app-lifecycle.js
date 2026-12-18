@@ -1,4 +1,6 @@
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { logger } = require('../shared/logger');
 const { CaptureService } = require('../services/capture-service');
 const { getPlatformCapabilities } = require('../services/capabilities');
 const { PiGateway } = require('../services/pi-gateway');
@@ -8,6 +10,11 @@ const { SettingsStore } = require('../services/settings-store');
 const { IPC_CHANNELS, registerIpcHandlers } = require('./ipc');
 const { OverlayController } = require('./overlay-controller');
 const { registerShortcuts, unregisterShortcuts } = require('./shortcuts');
+const { MeetingService } = require('../services/meeting-service');
+const { MeetingStore } = require('../services/meeting-store');
+const { TranscriptionService } = require('../services/transcription-service');
+const { GeminiTranscriptionService } = require('../services/gemini-transcription-service');
+const { SherpaTranscriptionService } = require('../services/sherpa-transcription-service');
 
 function loadElectron(explicitElectron) {
   if (explicitElectron) return explicitElectron;
@@ -15,6 +22,143 @@ function loadElectron(explicitElectron) {
     return require('electron');
   } catch {
     return {};
+  }
+}
+
+function matchesFileUrl(value, expected) {
+  if (typeof value !== 'string' || typeof expected !== 'string') return false;
+  try {
+    const actualHref = new URL(value).href.split('#')[0];
+    const expectedHref = new URL(expected).href.split('#')[0];
+    if (actualHref === expectedHref) return true;
+    return process.platform === 'win32'
+      && actualHref.startsWith('file:///')
+      && expectedHref.startsWith('file:///')
+      && actualHref.toLowerCase() === expectedHref.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function configureMediaSession({ electron, overlayController }) {
+  const mediaSession = electron.session?.defaultSession;
+  if (!mediaSession) {
+    logger.error('meeting_media_session_unavailable');
+    return null;
+  }
+  const expectedUrl = typeof overlayController.shellPath === 'string'
+    ? pathToFileURL(overlayController.shellPath).href
+    : null;
+  const isOverlayMainFrame = (frame) => {
+    const mainFrame = overlayController.getWindow()?.webContents?.mainFrame;
+    return Boolean(
+      expectedUrl
+      && frame
+      && frame.parent === null
+      && mainFrame
+      && frame.processId === mainFrame.processId
+      && frame.routingId === mainFrame.routingId
+      && matchesFileUrl(frame.url, expectedUrl)
+    );
+  };
+  const isFileOrigin = (origin) => typeof origin === 'string'
+    && (origin === 'null' || origin === 'file://' || origin.startsWith('file://'));
+  const originKind = (origin) => origin === 'null'
+    ? 'opaque'
+    : isFileOrigin(origin)
+      ? 'file'
+      : typeof origin === 'string' ? 'other' : 'missing';
+  const isOverlayWebContents = (webContents) => Boolean(
+    expectedUrl
+    && webContents === overlayController.getWindow()?.webContents
+    && matchesFileUrl(webContents.getURL?.(), expectedUrl)
+  );
+  const ownsOverlayRequest = (webContents, details = {}, securityOrigin = details.securityOrigin) => Boolean(
+    isOverlayWebContents(webContents)
+    && details.isMainFrame === true
+    && (!details.requestingUrl || matchesFileUrl(details.requestingUrl, expectedUrl))
+    && (securityOrigin === undefined || isFileOrigin(securityOrigin))
+  );
+  if (typeof mediaSession.setDisplayMediaRequestHandler === 'function') {
+    mediaSession.setDisplayMediaRequestHandler((request, callback) => {
+      const videoRequested = request?.videoRequested === true;
+      const audioRequested = request?.audioRequested === true;
+      const userGesture = request?.userGesture === true;
+      const originAllowed = isFileOrigin(request?.securityOrigin);
+      const frameMatchesOverlay = isOverlayMainFrame(request?.frame);
+      const reasons = [];
+      if (!videoRequested) reasons.push('video-not-requested');
+      if (!audioRequested) reasons.push('audio-not-requested');
+      if (!userGesture) reasons.push('missing-user-gesture');
+      if (!originAllowed) reasons.push('origin-not-allowed');
+      if (!frameMatchesOverlay) reasons.push('frame-not-overlay-main');
+      const decision = {
+        videoRequested,
+        audioRequested,
+        userGesture,
+        originKind: originKind(request?.securityOrigin),
+        frameIsMain: request?.frame?.parent === null,
+        frameUrlMatchesShell: matchesFileUrl(request?.frame?.url, expectedUrl),
+        frameMatchesOverlay,
+        reasons
+      };
+      if (reasons.length) {
+        logger.warn('meeting_display_capture_denied', decision);
+        callback({});
+        return;
+      }
+      logger.info('meeting_display_capture_allowed', decision);
+      callback({ video: request.frame, audio: 'loopback' });
+    });
+  }
+  if (typeof mediaSession.setPermissionRequestHandler === 'function') {
+    mediaSession.setPermissionRequestHandler((webContents, permission, callback, details = {}) => {
+      const ownsRequest = ownsOverlayRequest(webContents, details);
+      const mediaTypes = Array.isArray(details.mediaTypes) ? details.mediaTypes : [];
+      const audioOnly = mediaTypes.length > 0 && mediaTypes.every((type) => type === 'audio');
+      const displayPrecheck = mediaTypes.length === 0;
+      const granted = ownsRequest && (
+        permission === 'display-capture'
+        || (permission === 'media' && (audioOnly || displayPrecheck))
+      );
+      if (permission === 'display-capture' || permission === 'media') {
+        const requestingUrlMatchesShell = typeof details.requestingUrl === 'string'
+          ? matchesFileUrl(details.requestingUrl, expectedUrl)
+          : null;
+        const decision = {
+          permission,
+          granted,
+          isMainFrame: details.isMainFrame === true,
+          requestingUrlMatchesShell,
+          originKind: originKind(details.securityOrigin),
+          mediaTypes: mediaTypes.filter((type) => type === 'audio' || type === 'video'),
+          senderMatchesOverlay: webContents === overlayController.getWindow()?.webContents,
+          senderUrlMatchesShell: matchesFileUrl(webContents.getURL?.(), expectedUrl)
+        };
+        const eventPrefix = permission === 'display-capture' ? 'meeting_display_permission' : 'meeting_media_permission';
+        if (granted) logger.info(`${eventPrefix}_granted`, decision);
+        else logger.warn(`${eventPrefix}_denied`, decision);
+      }
+      callback(granted);
+    });
+  }
+  logger.info('meeting_media_handlers_registered', {
+    displayMediaRequestHandler: typeof mediaSession.setDisplayMediaRequestHandler === 'function',
+    permissionRequestHandler: typeof mediaSession.setPermissionRequestHandler === 'function'
+  });
+  return mediaSession;
+}
+
+function clearMediaSession(mediaSession) {
+  try {
+    mediaSession?.setDisplayMediaRequestHandler?.(null);
+  } catch {
+    // The session is already shutting down.
+  }
+  try {
+    mediaSession?.setPermissionRequestHandler?.(null);
+  } catch {
+    // The session is already shutting down.
   }
 }
 
@@ -57,10 +201,37 @@ function createApplication(explicitElectron, options = {}) {
     shellPath: path.join(root, 'renderer', 'shell.html'),
     settingsStore
   });
+  const meetingStore = options.meetingStore || new MeetingStore({ userDataPath: settingsStore.userDataPath || app.getPath?.('userData') });
+  const transcriptionService = options.transcriptionService || new TranscriptionService({
+    ...options.transcriptionOptions,
+    resolveApiKey: () => gateway.getOpenAiApiKey()
+  });
+  const geminiTranscriptionService = options.geminiTranscriptionService || new GeminiTranscriptionService({
+    ...options.geminiTranscriptionOptions,
+    resolveApiKey: () => gateway.getGeminiApiKey()
+  });
+  const sherpaTranscriptionService = options.sherpaTranscriptionService || new SherpaTranscriptionService({
+    ...options.sherpaTranscriptionOptions,
+    userDataPath: settingsStore.userDataPath || app.getPath?.('userData')
+  });
+  const meetingService = options.meetingService || new MeetingService({
+    transcriptionProviders: {
+      openai: transcriptionService,
+      gemini: geminiTranscriptionService,
+      sherpa: sherpaTranscriptionService
+    },
+    meetingStore,
+    gateway,
+    settingsStore,
+    dialog: electron.dialog,
+    app,
+    ownerWindow: () => overlayController.getWindow()
+  });
   let unregisterIpc;
   let shortcutStatus;
   let tray;
   let initialized = false;
+  let mediaSession;
   function triggerRenderer(action) {
     overlayController.show();
     const window = overlayController.getWindow();
@@ -75,14 +246,17 @@ function createApplication(explicitElectron, options = {}) {
     initialized = true;
     unregisterIpc = registerIpcHandlers({
       ipcMain: electron.ipcMain,
+      app,
       gateway,
       captureService,
       settingsStore,
       sessionStore,
       promptCatalog,
       overlayController,
-      capabilitiesProvider: () => getPlatformCapabilities({ electron })
+      capabilitiesProvider: () => getPlatformCapabilities({ electron }),
+      meetingService,
     });
+    mediaSession = configureMediaSession({ electron, overlayController });
     shortcutStatus = registerShortcuts({
       globalShortcut: electron.globalShortcut,
       handlers: {
@@ -95,7 +269,8 @@ function createApplication(explicitElectron, options = {}) {
           overlayController.toggle();
         },
         captureDisplay: () => triggerRenderer('captureDisplay'),
-        captureArea: () => triggerRenderer('captureArea')
+        captureArea: () => triggerRenderer('captureArea'),
+        openSettings: () => triggerRenderer('openSettings')
       }
     });
     tray = createTray({ electron, app, overlayController, onSettings: () => triggerRenderer('openSettings') });
@@ -106,6 +281,8 @@ function createApplication(explicitElectron, options = {}) {
   function cleanup() {
     unregisterIpc?.();
     unregisterShortcuts({ globalShortcut: electron.globalShortcut });
+    meetingService.cleanup?.();
+    clearMediaSession(mediaSession);
     void gateway.abortActivePiRun?.();
     tray?.destroy?.();
     overlayController.destroy();
@@ -122,6 +299,11 @@ function createApplication(explicitElectron, options = {}) {
     captureService,
     overlayController,
     initialize,
+    meetingStore,
+    transcriptionService,
+    geminiTranscriptionService,
+    sherpaTranscriptionService,
+    meetingService,
     cleanup,
     get shortcutStatus() { return shortcutStatus; },
     get tray() { return tray; }
@@ -139,6 +321,7 @@ async function start(explicitElectron) {
     return null;
   }
   if (!electron.app.requestSingleInstanceLock()) {
+    logger.warn('app_single_instance_lock_unavailable');
     electron.app.quit();
     return null;
   }
@@ -150,8 +333,8 @@ async function start(explicitElectron) {
   await application.initialize();
   electron.app.on('activate', () => application.overlayController.show());
   return application;
-}
 
+}
 if (process.versions.electron) {
   void start().catch((error) => {
     process.stderr.write(`[clueless] startup failed: ${error.stack || error}\n`);
@@ -159,4 +342,4 @@ if (process.versions.electron) {
   });
 }
 
-module.exports = { createApplication, createTray, start };
+module.exports = { createApplication, createTray, start, configureMediaSession, clearMediaSession, matchesFileUrl };

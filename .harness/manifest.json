@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "profile": "lite",
+  "profile": "standard",
   "project": {
     "kind": "desktop",
     "stacks": [
@@ -27,20 +27,26 @@
       "artifacts": [
         "AGENTS.md",
         "PRD.md",
+        "README.md",
         "docs/index.md"
       ],
       "verify": [
-        "inspect: links resolve"
+        "inspect: links resolve",
+        "npm run check"
       ]
     },
     "repository_commands": {
       "status": "implemented",
       "artifacts": [
         "package.json",
+        "scripts/doctor.js",
+        "scripts/gc.js",
         "scripts/setup.js"
       ],
       "verify": [
         "npm run setup",
+        "npm run doctor",
+        "npm run gc",
         "npm run check"
       ]
     },
@@ -53,6 +59,69 @@
       "verify": [
         "npm test",
         "npm run check"
+      ]
+    },
+    "evaluation": {
+      "status": "implemented",
+      "artifacts": [
+        "test/smoke.test.js"
+      ],
+      "verify": [
+        "npm test"
+      ]
+    },
+    "architecture_boundaries": {
+      "status": "implemented",
+      "artifacts": [
+        "scripts/check.js",
+        "src/main/ipc.js",
+        "src/main/preload.js",
+        "src/services/pi-gateway.js"
+      ],
+      "verify": [
+        "npm run check"
+      ]
+    },
+    "observability": {
+      "status": "implemented",
+      "artifacts": [
+        "src/main/index.js",
+        "src/shared/logger.js"
+      ],
+      "verify": [
+        "npm run dev"
+      ]
+    },
+    "review_loop": {
+      "status": "implemented",
+      "artifacts": [
+        "AGENTS.md",
+        "docs/index.md",
+        "test/smoke.test.js"
+      ],
+      "verify": [
+        "npm test",
+        "npm run check"
+      ]
+    },
+    "workspace_cleanup": {
+      "status": "implemented",
+      "artifacts": [
+        "package.json",
+        "scripts/gc.js"
+      ],
+      "verify": [
+        "npm run gc"
+      ]
+    },
+    "entropy_control": {
+      "status": "partial",
+      "artifacts": [
+        "AGENTS.md",
+        "docs/index.md"
+      ],
+      "verify": [
+        "inspect: findings have evidence and remediation"
       ]
     },
     "interactive_legibility": {
@@ -91,6 +160,8 @@
     "renderer/styles/shell.css",
     "renderer/styles/tokens.css",
     "scripts/check.js",
+    "scripts/doctor.js",
+    "scripts/gc.js",
     "scripts/setup.js",
     "src/main/app-lifecycle.js",
     "src/main/index.js",
@@ -116,14 +187,19 @@
     "check": "npm run check",
     "test": "npm test",
     "eval": null,
-    "doctor": null,
-    "gc": null
+    "doctor": "npm run doctor",
+    "gc": "npm run gc"
   },
   "deferred": [
     {
       "capability": "ci",
-      "reason": "No CI provider is configured or established in the repository.",
-      "next_step": "Select and configure a CI provider when remote repository is established."
+      "reason": "No CI provider is configured for the public repository.",
+      "next_step": "Configure a GitHub Actions provider for main and record the workflow in the manifest."
+    },
+    {
+      "capability": "entropy_control",
+      "reason": "No deterministic semantic-drift detector exists yet.",
+      "next_step": "Run kuskus reconcile after material changes and add a focused drift check when repeated drift is observed."
     }
   ],
   "evidence_gaps": []
