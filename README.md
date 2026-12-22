@@ -108,4 +108,4 @@ It still needs a provider. It does not pretend the invoice is a feature.
 
 ## License
 
-No `LICENSE` file has been added yet. Treat this checkout as development source, not a redistribution grant.
+The original project material is licensed under MITNC-1.0. See [LICENSE](LICENSE).
