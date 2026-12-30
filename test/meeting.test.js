@@ -253,3 +253,58 @@ test('failed transcription finalization saves available transcript and releases 
   assert.notEqual(nextMeeting.meetingId, meetingId);
   await service.cancelMeeting({ meetingId: nextMeeting.meetingId });
 });
+
+test('meeting keeps stable timestamp order and latest final text after late or corrected segments', async () => {
+  let provider;
+  let saved;
+  let summaryContext;
+  const service = new MeetingService({
+    transcriptionService: {
+      isConfigured: async () => true,
+      open: async (callbacks) => {
+        provider = callbacks;
+        return { finish: async () => {} };
+      }
+    },
+    meetingStore: { save: async (meeting) => { saved = meeting; } },
+    settingsStore: { getPublicSettings: () => ({ provider: 'fake', model: 'fake' }) },
+    gateway: {
+      async executeRequest(req, emit) {
+        summaryContext = req.contextText;
+        emit({ type: 'delta', delta: SUMMARY });
+        return [{ type: 'completed' }];
+      }
+    }
+  });
+  const { meetingId } = await service.startMeeting({ source: 'microphone' });
+  await service.beginMeetingCapture({ meetingId });
+  const events = [];
+  service.onEvent((event) => { if (event.type === 'transcript') events.push(event); });
+  const send = (segmentId, timestampMs, text, final = true) =>
+    provider.onTranscript({ segmentId, timestampMs, text, final });
+
+  send('A', 5, 'partial A', false);
+  send('A', 5, 'A');
+  send('B', 10, 'B');
+  send('C', 10, 'C');
+  send('D', 3, 'D');
+  send('C', 2, 'C moved earlier');
+  send('C', 5, 'C corrected'); // now tied with A, but C was before A
+  send('E', 5, 'E'); // a late arrival follows previous ties
+  send('B', 1, 'B moved earlier');
+  send('D', 1, 'D corrected');
+  send('B', 20, '   '); // empty finals don't replace the last recognized text
+  send('F', 51, 'unfinished F', false);
+  send('G', 50, 'G');
+  const { meeting } = await service.stopMeeting({ meetingId });
+  const expected = [
+    ['B', 1, 'B moved earlier'], ['D', 1, 'D corrected'],
+    ['C', 5, 'C corrected'], ['A', 5, 'A'], ['E', 5, 'E'], ['G', 50, 'G']
+  ].map(([segmentId, timestampMs, text]) => ({ segmentId, timestampMs, text }));
+  assert.deepEqual(meeting.transcript, expected);
+  assert.deepEqual(saved.transcript, expected);
+  assert.equal(summaryContext, 'Timestamped transcript:\n' + expected.map(s => `[${s.timestampMs} ms] ${s.text}`).join('\n'));
+  assert.deepEqual(events.map(e => e.segmentId), ['A','A','B','C','D','C','C','E','B','D','B','F','G']);
+  assert.equal(events[0].final, false);
+  assert.equal(events[10].text, '   ');
+});

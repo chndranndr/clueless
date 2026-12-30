@@ -167,6 +167,8 @@ class MeetingService {
       audioSamples: 0,
       lastProgressMs: 0,
       transcript: [],
+      segmentById: new Map(),
+      latestTranscriptMs: -Infinity,
       cancelled: false
     };
     this.active = active;
@@ -236,15 +238,22 @@ class MeetingService {
       final: Boolean(segment.final)
     };
     if (transcriptEvent.final && transcriptEvent.text.trim()) {
-      const existing = active.transcript.findIndex((item) => item.segmentId === transcriptEvent.segmentId);
-      const savedSegment = {
-        segmentId: transcriptEvent.segmentId,
-        timestampMs: transcriptEvent.timestampMs,
-        text: transcriptEvent.text
-      };
-      if (existing === -1) active.transcript.push(savedSegment);
-      else active.transcript[existing] = savedSegment;
-      active.transcript.sort((a, b) => a.timestampMs - b.timestampMs);
+      const { segmentId, timestampMs, text } = transcriptEvent;
+      const existing = active.segmentById.get(segmentId);
+      if (existing) {
+        existing.timestampMs = timestampMs;
+        existing.text = text;
+      } else {
+        const saved = { segmentId, timestampMs, text };
+        active.transcript.push(saved);
+        active.segmentById.set(segmentId, saved);
+      }
+      // Ordinary finals arrive chronologically. Corrections and late arrivals
+      // retain the existing stable timestamp order, including ties.
+      if (existing || !(timestampMs >= active.latestTranscriptMs)) {
+        active.transcript.sort((a, b) => a.timestampMs - b.timestampMs);
+      }
+      active.latestTranscriptMs = Math.max(active.latestTranscriptMs, timestampMs);
     }
     this.emit(transcriptEvent);
   }
