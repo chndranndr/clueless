@@ -72,7 +72,6 @@ function checkFormat(autoFix = false) {
     let content = fs.readFileSync(full, 'utf8');
     let changed = false;
 
-    // Check trailing whitespace on lines
     const lines = content.split('\n');
     for (let i = 0; i < lines.length; i++) {
       if (/[ \t]+$/.test(lines[i])) {
@@ -84,7 +83,6 @@ function checkFormat(autoFix = false) {
       }
     }
 
-    // Check single trailing newline
     if (content.length > 0 && !content.endsWith('\n')) {
       violations.push(`${rel} missing newline at EOF`);
       if (autoFix) {
@@ -203,17 +201,14 @@ function checkManifest() {
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
-  // 1. Schema version
   if (manifest.schema_version !== 2) {
     throw new Error(`Invalid schema_version: expected integer 2, got ${manifest.schema_version}`);
   }
 
-  // 2. Profile
   if (!['lite', 'standard', 'full'].includes(manifest.profile)) {
     throw new Error(`Invalid profile: ${manifest.profile}`);
   }
 
-  // 3. Project metadata
   if (!manifest.project || typeof manifest.project !== 'object') {
     throw new Error('Missing project object');
   }
@@ -228,7 +223,6 @@ function checkManifest() {
     throw new Error('project.stacks must be alphabetically sorted');
   }
 
-  // 4. Stable command slots in exact order
   if (!manifest.commands || typeof manifest.commands !== 'object') {
     throw new Error('Missing commands object');
   }
@@ -240,7 +234,6 @@ function checkManifest() {
   }
   const validCommands = new Set(Object.values(manifest.commands).filter(Boolean));
 
-  // 5. Capabilities validation
   if (!manifest.capabilities || typeof manifest.capabilities !== 'object') {
     throw new Error('Missing capabilities object');
   }
@@ -260,7 +253,6 @@ function checkManifest() {
       }
     }
 
-    // Verify-entry grammar check
     if (cap.verify !== undefined) {
       if (!Array.isArray(cap.verify) || cap.verify.length === 0) {
         throw new Error(`Capability "${name}" verify must be non-empty array when present`);
@@ -274,7 +266,6 @@ function checkManifest() {
             throw new Error(`Unknown inspection entry in capability "${name}": "${v}"`);
           }
         } else {
-          // Token grammar validation
           const tokens = v.split(' ');
           for (const tok of tokens) {
             if (!VERIFY_TOKEN_REGEX.test(tok) || tok.includes('..')) {
@@ -289,7 +280,6 @@ function checkManifest() {
     }
   }
 
-  // 6. Managed artifacts check
   if (!Array.isArray(manifest.managed_artifacts)) {
     throw new Error('managed_artifacts must be an array');
   }
@@ -304,7 +294,6 @@ function checkManifest() {
     }
   }
 
-  // 7. Deferred entries check
   if (!Array.isArray(manifest.deferred)) {
     throw new Error('deferred must be an array');
   }
@@ -318,7 +307,6 @@ function checkManifest() {
     }
   }
 
-  // 8. Evidence gaps check
   if (!Array.isArray(manifest.evidence_gaps)) {
     throw new Error('evidence_gaps must be an array');
   }

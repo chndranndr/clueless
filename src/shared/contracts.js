@@ -104,7 +104,6 @@ function validateRequest(req) {
     throw new Error(`Invalid contextPolicy: ${req.contextPolicy}. Expected one of: ${CONTEXT_POLICIES.join(', ')}`);
   }
 
-  // When image is present, enforce the PRD §8.3 image structure
   if (req.image !== undefined) {
     if (!req.image || typeof req.image !== 'object') {
       throw new Error('Request image must be a non-null object');
@@ -158,7 +157,6 @@ function validateEvent(evt) {
     throw new Error('Event transcript must be a string if provided');
   }
 
-  // When error is present, enforce the PRD §8.4 error structure
   if (evt.error !== undefined) {
     if (!evt.error || typeof evt.error !== 'object') {
       throw new Error('Event error must be a non-null object');

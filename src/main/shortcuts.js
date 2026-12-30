@@ -68,7 +68,6 @@ function resolveArgs(globalShortcutOrOptions, shortcutMap, handlers) {
     };
   }
 
-  // A handler-only second argument is a useful shorthand for the defaults.
   if (
     shortcutMap &&
     typeof shortcutMap === 'object' &&
