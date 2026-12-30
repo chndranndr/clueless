@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { execSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 
@@ -69,39 +69,23 @@ function checkFormat(autoFix = false) {
   for (const rel of files) {
     const full = path.join(root, rel);
     if (!fs.existsSync(full)) continue;
-    let content = fs.readFileSync(full, 'utf8');
-    let changed = false;
+    const original = fs.readFileSync(full, 'utf8');
+    const lines = original.split('\n').map((line, i) => {
+      const trimmed = line.replace(/[ \t]+(\r?)$/, '$1');
+      if (trimmed !== line) violations.push(`${rel}:${i + 1} trailing whitespace`);
+      return trimmed;
+    });
+    let content = lines.join('\n');
 
-    // Check trailing whitespace on lines
-    const lines = content.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (/[ \t]+$/.test(lines[i])) {
-        violations.push(`${rel}:${i + 1} trailing whitespace`);
-        if (autoFix) {
-          lines[i] = lines[i].replace(/[ \t]+$/, '');
-          changed = true;
-        }
-      }
-    }
-
-    // Check single trailing newline
-    if (content.length > 0 && !content.endsWith('\n')) {
+    if (original.length > 0 && !content.endsWith('\n')) {
       violations.push(`${rel} missing newline at EOF`);
-      if (autoFix) {
-        content = lines.join('\n') + '\n';
-        changed = true;
-      }
-    } else if (content.endsWith('\n\n') && !rel.endsWith('.md')) {
+      content += original.includes('\r\n') ? '\r\n' : '\n';
+    } else if (!rel.endsWith('.md') && /(?:\r?\n){2,}$/.test(content)) {
       violations.push(`${rel} multiple trailing newlines at EOF`);
-      if (autoFix) {
-        content = content.replace(/\n+$/, '\n');
-        changed = true;
-      }
+      content = content.replace(/(\r?\n)(?:\r?\n)+$/, '$1');
     }
 
-    if (autoFix && changed) {
-      fs.writeFileSync(full, content.endsWith('\n') ? content : lines.join('\n') + '\n', 'utf8');
-    }
+    if (autoFix && content !== original) fs.writeFileSync(full, content, 'utf8');
   }
 
   if (violations.length > 0 && !autoFix) {
@@ -130,12 +114,13 @@ function checkSyntax() {
     }
   }
 
+  collectJs(path.join(root, 'renderer'));
   collectJs(path.join(root, 'src'));
   collectJs(path.join(root, 'scripts'));
   collectJs(path.join(root, 'test'));
 
   for (const file of jsFiles) {
-    execSync(`node --check "${file}"`, { stdio: 'pipe' });
+    execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
   }
   process.stdout.write(`[check:syntax] OK (${jsFiles.length} files)\n`);
   return true;
@@ -203,17 +188,14 @@ function checkManifest() {
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
-  // 1. Schema version
   if (manifest.schema_version !== 2) {
     throw new Error(`Invalid schema_version: expected integer 2, got ${manifest.schema_version}`);
   }
 
-  // 2. Profile
   if (!['lite', 'standard', 'full'].includes(manifest.profile)) {
     throw new Error(`Invalid profile: ${manifest.profile}`);
   }
 
-  // 3. Project metadata
   if (!manifest.project || typeof manifest.project !== 'object') {
     throw new Error('Missing project object');
   }
@@ -228,7 +210,6 @@ function checkManifest() {
     throw new Error('project.stacks must be alphabetically sorted');
   }
 
-  // 4. Stable command slots in exact order
   if (!manifest.commands || typeof manifest.commands !== 'object') {
     throw new Error('Missing commands object');
   }
@@ -240,7 +221,6 @@ function checkManifest() {
   }
   const validCommands = new Set(Object.values(manifest.commands).filter(Boolean));
 
-  // 5. Capabilities validation
   if (!manifest.capabilities || typeof manifest.capabilities !== 'object') {
     throw new Error('Missing capabilities object');
   }
@@ -260,7 +240,6 @@ function checkManifest() {
       }
     }
 
-    // Verify-entry grammar check
     if (cap.verify !== undefined) {
       if (!Array.isArray(cap.verify) || cap.verify.length === 0) {
         throw new Error(`Capability "${name}" verify must be non-empty array when present`);
@@ -274,7 +253,6 @@ function checkManifest() {
             throw new Error(`Unknown inspection entry in capability "${name}": "${v}"`);
           }
         } else {
-          // Token grammar validation
           const tokens = v.split(' ');
           for (const tok of tokens) {
             if (!VERIFY_TOKEN_REGEX.test(tok) || tok.includes('..')) {
@@ -289,7 +267,6 @@ function checkManifest() {
     }
   }
 
-  // 6. Managed artifacts check
   if (!Array.isArray(manifest.managed_artifacts)) {
     throw new Error('managed_artifacts must be an array');
   }
@@ -304,7 +281,6 @@ function checkManifest() {
     }
   }
 
-  // 7. Deferred entries check
   if (!Array.isArray(manifest.deferred)) {
     throw new Error('deferred must be an array');
   }
@@ -318,7 +294,6 @@ function checkManifest() {
     }
   }
 
-  // 8. Evidence gaps check
   if (!Array.isArray(manifest.evidence_gaps)) {
     throw new Error('evidence_gaps must be an array');
   }
