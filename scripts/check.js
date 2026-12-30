@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { execSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
 
@@ -69,39 +69,23 @@ function checkFormat(autoFix = false) {
   for (const rel of files) {
     const full = path.join(root, rel);
     if (!fs.existsSync(full)) continue;
-    let content = fs.readFileSync(full, 'utf8');
-    let changed = false;
+    const original = fs.readFileSync(full, 'utf8');
+    const lines = original.split('\n').map((line, i) => {
+      const trimmed = line.replace(/[ \t]+(\r?)$/, '$1');
+      if (trimmed !== line) violations.push(`${rel}:${i + 1} trailing whitespace`);
+      return trimmed;
+    });
+    let content = lines.join('\n');
 
-    // Check trailing whitespace on lines
-    const lines = content.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (/[ \t]+$/.test(lines[i])) {
-        violations.push(`${rel}:${i + 1} trailing whitespace`);
-        if (autoFix) {
-          lines[i] = lines[i].replace(/[ \t]+$/, '');
-          changed = true;
-        }
-      }
-    }
-
-    // Check single trailing newline
-    if (content.length > 0 && !content.endsWith('\n')) {
+    if (original.length > 0 && !content.endsWith('\n')) {
       violations.push(`${rel} missing newline at EOF`);
-      if (autoFix) {
-        content = lines.join('\n') + '\n';
-        changed = true;
-      }
-    } else if (content.endsWith('\n\n') && !rel.endsWith('.md')) {
+      content += original.includes('\r\n') ? '\r\n' : '\n';
+    } else if (!rel.endsWith('.md') && /(?:\r?\n){2,}$/.test(content)) {
       violations.push(`${rel} multiple trailing newlines at EOF`);
-      if (autoFix) {
-        content = content.replace(/\n+$/, '\n');
-        changed = true;
-      }
+      content = content.replace(/(\r?\n)(?:\r?\n)+$/, '$1');
     }
 
-    if (autoFix && changed) {
-      fs.writeFileSync(full, content.endsWith('\n') ? content : lines.join('\n') + '\n', 'utf8');
-    }
+    if (autoFix && content !== original) fs.writeFileSync(full, content, 'utf8');
   }
 
   if (violations.length > 0 && !autoFix) {
@@ -130,12 +114,13 @@ function checkSyntax() {
     }
   }
 
+  collectJs(path.join(root, 'renderer'));
   collectJs(path.join(root, 'src'));
   collectJs(path.join(root, 'scripts'));
   collectJs(path.join(root, 'test'));
 
   for (const file of jsFiles) {
-    execSync(`node --check "${file}"`, { stdio: 'pipe' });
+    execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
   }
   process.stdout.write(`[check:syntax] OK (${jsFiles.length} files)\n`);
   return true;
