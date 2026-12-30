@@ -61,6 +61,104 @@ function getTrackedSourceFiles() {
   return files;
 }
 
+// Without a Markdown parser, only trim unambiguous prose. Keep literal blocks
+// byte-for-byte; opt out for documents with nested containers, inline code,
+// HTML or links, whose literal contents can cross otherwise ordinary lines.
+function markdownLiteralLines(lines) {
+  const keep = new Set();
+  let fence = null;
+  for (const [i, raw] of lines.entries()) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      keep.add(i);
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length &&
+          /^[ \t]*$/.test(marker[2])) fence = null;
+    } else if (marker) {
+      if (marker[1][0] === '`' && marker[2].includes('`')) return null;
+      fence = marker[1];
+      keep.add(i);
+    } else if (/[`<\[]|~{3}/.test(line) || /^ {0,3}(?:>|[-+*](?:\s|$)|\d{1,9}[.)](?:\s|$))/.test(line)) {
+      return null;
+    } else if (/^[ \t]/.test(line)) {
+      keep.add(i);
+    }
+  }
+  return keep;
+}
+
+// Track quasis, including nested interpolation. An ambiguous slash may start a
+// regex, and legacy script comments depend on context. Rather than infer a JS
+// grammar, leave that suffix alone through the last possible template delimiter.
+function templateRanges(text) {
+  const last = text.lastIndexOf('`');
+  if (last < 0) return [];
+  const codeToken = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?(?:\*\/|$)|<!--|-->|#!|[\/`{}]/g;
+  const rawToken = /\\[\s\S]|`|\$\{/g;
+  const ranges = [], depths = [];
+  let offset = 0, raw = -1;
+  while (offset <= last) {
+    const scanner = raw >= 0 ? rawToken : codeToken;
+    scanner.lastIndex = offset;
+    const m = scanner.exec(text);
+    if (!m) break;
+    offset = scanner.lastIndex;
+    const token = m[0];
+    if (raw >= 0) {
+      if (token === '`' || token === '${') {
+        ranges.push([raw, m.index]);
+        raw = -1;
+        if (token === '${') depths.push(1);
+      }
+    } else if (token === '/' || token === '<!--' || token === '-->' || token === '#!') {
+      if (m.index < last) ranges.push([m.index, last]);
+      break;
+    } else if (token === '`') {
+      raw = m.index;
+    } else if (depths.length && token === '{') {
+      depths[depths.length - 1]++;
+    } else if (depths.length && token === '}' && --depths[depths.length - 1] === 0) {
+      depths.pop();
+      raw = m.index;
+    }
+  }
+  if (raw >= 0) ranges.push([raw, text.length]);
+  return ranges;
+}
+
+function formattedLines(original, rel, violations) {
+  if (!/[ \t](?:\r?\n|$)/.test(original)) return original;
+  const lines = original.split('\n');
+  const md = rel.endsWith('.md');
+  const protectedMd = md && markdownLiteralLines(lines);
+  const ranges = rel.endsWith('.js') ? templateRanges(original) : [];
+  let offset = 0, range = 0;
+  return lines.map((line, i) => {
+    const start = offset;
+    offset += line.length + 1;
+    const end = line.length - (line.endsWith('\r') ? 1 : 0);
+    let trim = end;
+    while (trim && (line[trim - 1] === ' ' || line[trim - 1] === '\t')) trim--;
+    if (trim === end) return line;
+    const at = start + trim;
+    while (range < ranges.length && at >= ranges[range][1]) range++;
+    if (range < ranges.length && at >= ranges[range][0]) return line;
+    if (md && (!protectedMd || protectedMd.has(i) || line[trim - 1] === '\\' ||
+        line.slice(trim, end).includes('  '))) return line;
+    violations.push(`${rel}:${i + 1} trailing whitespace`);
+    return line.slice(0, trim) + line.slice(end);
+  }).join('\n');
+}
+
+function singleFinalNewlineEnd(text) {
+  let cursor = text.length, keep = cursor;
+  while (cursor && text[cursor - 1] === '\n') {
+    keep = cursor;
+    cursor -= text[cursor - 2] === '\r' ? 2 : 1;
+  }
+  return keep;
+}
+
 function checkFormat(autoFix = false) {
   process.stdout.write('[format] Running deterministic whitespace and formatting check...\n');
   const files = getTrackedSourceFiles();
@@ -70,19 +168,18 @@ function checkFormat(autoFix = false) {
     const full = path.join(root, rel);
     if (!fs.existsSync(full)) continue;
     const original = fs.readFileSync(full, 'utf8');
-    const lines = original.split('\n').map((line, i) => {
-      const trimmed = line.replace(/[ \t]+(\r?)$/, '$1');
-      if (trimmed !== line) violations.push(`${rel}:${i + 1} trailing whitespace`);
-      return trimmed;
-    });
-    let content = lines.join('\n');
+    let content = formattedLines(original, rel, violations);
 
     if (original.length > 0 && !content.endsWith('\n')) {
       violations.push(`${rel} missing newline at EOF`);
       content += original.includes('\r\n') ? '\r\n' : '\n';
-    } else if (!rel.endsWith('.md') && /(?:\r?\n){2,}$/.test(content)) {
-      violations.push(`${rel} multiple trailing newlines at EOF`);
-      content = content.replace(/(\r?\n)(?:\r?\n)+$/, '$1');
+    }
+    if (!rel.endsWith('.md')) {
+      const end = singleFinalNewlineEnd(content);
+      if (end < content.length) {
+        violations.push(`${rel} multiple trailing newlines at EOF`);
+        content = content.slice(0, end);
+      }
     }
 
     if (autoFix && content !== original) fs.writeFileSync(full, content, 'utf8');

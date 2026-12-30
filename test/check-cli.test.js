@@ -21,7 +21,13 @@ function fixture(t) {
   fs.writeFileSync(path.join(root, '.harness/manifest.json'), JSON.stringify(manifest) + '\n');
   return {
     write: (file, contents) => fs.writeFileSync(path.join(root, file), contents),
+    stamp: file => {
+      const full = path.join(root, file);
+      fs.utimesSync(full, 100, 100);
+      return () => fs.statSync(full).mtimeMs;
+    },
     read: file => fs.readFileSync(path.join(root, file), 'utf8'),
+    run: code => spawnSync(process.execPath, ['-e', code], { cwd: root, encoding: 'utf8' }),
     check: (...args) => spawnSync(process.execPath, ['scripts/check.js', ...args], { cwd: root, encoding: 'utf8' })
   };
 }
@@ -60,4 +66,82 @@ test('full check rejects invalid JavaScript in each shipped renderer entry', t =
   }
   const valid = f.check();
   assert.equal(valid.status, 0, valid.stderr);
+});
+
+for (const [name, eol] of [['LF', '\n'], ['CRLF', '\r\n']]) {
+  test(`format preserves template data and CommonMark breaks/code (${name})`, t => {
+    const f = fixture(t);
+    const js = [
+      'const raw = String.raw;',
+      'const nested = raw`outer  ',
+      'before ${raw`inner\t',
+      'after`}  ',
+      'escaped \\` marker  ',
+      'end`;',
+      'const other = 1;',
+      'module.exports = [nested, `cooked  ',
+      'end`];',
+      ''
+    ];
+    const md = [
+      'ordinary prose', 'hard break  ', 'next line', '',
+      '````typescript', 'literal  ', '```', 'literal\t', '````', '',
+      '~~~', 'other fence  ', '~~~', '', '    indented code\t', '', 'done', ''
+    ];
+    const jf = 'src/values.js', mf = 'src/notes.md';
+    const expectedJs = js.join(eol), expectedMd = md.join(eol);
+    js[0] += '   ';
+    js[js.indexOf('const other = 1;')] += ' ';
+    js[js.length - 2] += '\t';
+    md[0] += ' ';
+    md[md.length - 2] += '\t';
+    f.write(jf, js.join(eol)); f.write(mf, md.join(eol));
+    const evaluated = () => {
+      const result = f.run('process.stdout.write(JSON.stringify(require("./src/values.js")))');
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    const values = evaluated();
+    assert.deepEqual(values, ['outer  \nbefore inner\t\nafter  \nescaped \\` marker  \nend', 'cooked  \nend']);
+    const jsTime = f.stamp(jf), mdTime = f.stamp(mf);
+    const dry = f.check('--format');
+    assert.deepEqual([jsTime(), mdTime()], [100_000, 100_000]);
+    assert.equal(dry.status, 1);
+    assert.equal(f.read(jf), js.join(eol)); assert.equal(f.read(mf), md.join(eol));
+    const fixed = f.check('--format', '--fix');
+    assert.equal(fixed.status, 0, fixed.stderr);
+    assert.deepEqual(evaluated(), values);
+    assert.equal(f.read(jf), expectedJs); assert.equal(f.read(mf), expectedMd);
+    f.stamp(jf); f.stamp(mf);
+    assert.equal(f.check('--format').status, 0);
+    assert.equal(f.check('--format', '--fix').status, 0);
+    assert.deepEqual([jsTime(), mdTime()], [100_000, 100_000]);
+    assert.equal(f.read(jf), expectedJs); assert.equal(f.read(mf), expectedMd);
+  });
+}
+
+test('preserves internal blank runs and keeps the first EOF line ending', t => {
+  const f = fixture(t);
+  const expected = 'a();\n' + '\n'.repeat(64_000) + 'b();\r\n';
+  f.write('src/blanks.js', expected + '\n\r\n');
+  assert.equal(f.check('--format', '--fix').status, 0);
+  assert.equal(f.read('src/blanks.js'), expected);
+  assert.equal(f.check('--format').status, 0);
+});
+
+test('format treats ambiguous JS and Markdown contexts conservatively', t => {
+  const f = fixture(t);
+  const complex = [
+    ['src/regex.js', 'const tick = /[`]/;\nconst raw = `first  \nlast`;\n'],
+    ['src/quoted.md', '> ~~~\n> code  \n> ~~~\n'],
+    ['src/html.md', '<pre>\nraw\t\n</pre>\n'],
+    ['src/inline.md', 'prefix `first  \nsecond`\n'],
+    ['src/escaped.md', 'literal backslash\\ \nnext\n'],
+    ['src/unclosed.md', '~~~\nraw\t\n'],
+    ['src/blanks.md', 'hard break  \nnext\n\n\n']
+  ];
+  for (const [file, input] of complex) f.write(file, input);
+  assert.equal(f.check('--format').status, 0);
+  assert.equal(f.check('--format', '--fix').status, 0);
+  for (const [file, input] of complex) assert.equal(f.read(file), input, file);
 });
