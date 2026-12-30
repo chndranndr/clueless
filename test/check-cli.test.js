@@ -145,3 +145,21 @@ test('format treats ambiguous JS and Markdown contexts conservatively', t => {
   assert.equal(f.check('--format', '--fix').status, 0);
   for (const [file, input] of complex) assert.equal(f.read(file), input, file);
 });
+
+test('format leaves Markdown with lone CR line separators byte-for-byte intact', t => {
+  const f = fixture(t);
+  const cases = [
+    ['src/mixed.md', 'Intro\r\r    literal \t\n\nTail.\n'],
+    ['src/cr.md', 'Intro\r\r~~~\rliteral \t\r~~~\r'],
+    ['src/incomplete.md', 'Intro\r\r~~~\rliteral \t']
+  ];
+  for (const [file, input] of cases) f.write(file, input);
+  const times = cases.map(([file]) => f.stamp(file));
+  assert.equal(f.check('--format').status, 0);
+  for (let i = 0; i < 2; i++) {
+    assert.equal(f.check('--format', '--fix').status, 0);
+    assert.equal(f.check('--format').status, 0);
+    for (const [file, input] of cases) assert.equal(f.read(file), input, file);
+    assert.deepEqual(times.map(time => time()), [100_000, 100_000, 100_000]);
+  }
+});

@@ -168,6 +168,9 @@ function checkFormat(autoFix = false) {
     const full = path.join(root, rel);
     if (!fs.existsSync(full)) continue;
     const original = fs.readFileSync(full, 'utf8');
+    // Lone CR is a valid Markdown line separator. Our LF-based scan cannot
+    // classify such blocks safely, so preserve the whole document, including EOF.
+    if (rel.endsWith('.md') && /\r(?!\n)/.test(original)) continue;
     let content = formattedLines(original, rel, violations);
 
     if (original.length > 0 && !content.endsWith('\n')) {
