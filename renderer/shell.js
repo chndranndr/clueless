@@ -28,12 +28,29 @@
       meetingId: null,
       attempt: null,
       segments: new Map(),
+      translations: new Map(),
       durationMs: 0,
       result: null,
       exportAvailable: false,
       summaryFailed: false,
       exporting: false,
-      view: 'transcript'
+      view: 'transcript',
+      decisionMode: 'decision',
+      liveTranslation: false,
+      liveAssist: true,
+      rollingNotes: true,
+      assist: null,
+      rollingSummary: { keyPoints: [], decisions: [], updatedAt: null },
+      glossary: []
+    },
+    kb: {
+      open: false,
+      loaded: false,
+      enabled: true,
+      activeProfileId: null,
+      editingProfileId: null,
+      profiles: [],
+      documents: []
     }
   };
 
@@ -184,18 +201,20 @@
   }
 
   function availableMeetingProviders() {
-    return isGeminiProvider() ? ['gemini', 'sherpa'] : ['openai', 'sherpa'];
+    return isGeminiProvider() ? ['gemini', 'sherpa'] : ['openai', 'openai-whisper', 'sherpa'];
   }
 
   function resolveMeetingTranscriptionProvider(settings) {
     if (settings?.meetingTranscriptionProvider === 'sherpa') return 'sherpa';
     if (settings?.provider === 'gemini') return 'gemini';
+    if (settings?.meetingTranscriptionProvider === 'openai-whisper') return 'openai-whisper';
     return 'openai';
   }
 
   function meetingProviderLabel(provider) {
     if (provider === 'sherpa') return 'Sherpa local';
     if (provider === 'gemini') return 'Gemini Live';
+    if (provider === 'openai-whisper') return 'OpenAI Whisper';
     return 'OpenAI Realtime';
   }
 
@@ -204,7 +223,11 @@
     if (!select) return;
     const options = isGeminiProvider()
       ? [modelOption('gemini', 'Gemini Live'), modelOption('sherpa', 'Sherpa · Local EN')]
-      : [modelOption('openai', 'OpenAI Realtime'), modelOption('sherpa', 'Sherpa · Local EN')];
+      : [
+          modelOption('openai', 'OpenAI Realtime'),
+          modelOption('openai-whisper', 'OpenAI Whisper (whisper-1)'),
+          modelOption('sherpa', 'Sherpa · Local EN')
+        ];
     select.replaceChildren(...options);
     select.value = state.meeting.provider;
   }
@@ -217,8 +240,22 @@
       $('meeting-disclosure').textContent = 'Sherpa transcription is English-only and runs locally; raw audio stays on this device. The finalized transcript is sent to your configured Pi summary provider.';
     } else if (state.meeting.provider === 'gemini') {
       $('meeting-disclosure').textContent = 'Audio is streamed to Gemini Live for transcription. The finalized transcript is sent to your configured Pi summary provider.';
+    } else if (state.meeting.provider === 'openai-whisper') {
+      $('meeting-disclosure').textContent = 'Speech segments are sent to OpenAI Whisper (whisper-1) for transcription. The finalized transcript is sent to your configured Pi summary provider.';
     } else {
       $('meeting-disclosure').textContent = 'Audio is streamed to OpenAI Realtime for transcription. The finalized transcript is sent to your configured Pi summary provider.';
+    }
+    const pipeline = $('meeting-pipeline-status');
+    if (pipeline) {
+      const sttLabel = state.meeting.provider === 'gemini'
+        ? 'Gemini Live (16kHz)'
+        : state.meeting.provider === 'sherpa'
+          ? 'Sherpa Local (16kHz)'
+          : state.meeting.provider === 'openai-whisper'
+            ? 'OpenAI Whisper (whisper-1)'
+            : 'OpenAI Realtime (24kHz)';
+      const routerLabel = isGeminiProvider() ? 'Decisions Router' : 'Heuristic Router';
+      pipeline.textContent = `${sttLabel} · ${routerLabel} · Pi Summary`;
     }
   }
 
@@ -245,8 +282,238 @@
   }
 
   function setMeetingView(view) {
-    state.meeting.view = view === 'summary' ? 'summary' : 'transcript';
+    if (view === 'summary' || view === 'notes' || view === 'transcript') {
+      state.meeting.view = view;
+    } else {
+      state.meeting.view = 'transcript';
+    }
     renderMeetingControls();
+  }
+
+  function renderCopilotToggles() {
+    const meeting = state.meeting;
+    const toggleMap = [
+      ['meeting-toggle-translation', meeting.liveTranslation === true],
+      ['meeting-toggle-assist', meeting.liveAssist !== false],
+      ['meeting-toggle-rolling', meeting.rollingNotes !== false]
+    ];
+    for (const [id, pressed] of toggleMap) {
+      const button = $(id);
+      if (button) button.setAttribute('aria-pressed', String(pressed));
+    }
+    const modeSelect = $('meeting-decision-mode');
+    if (modeSelect) {
+      const provider = state.settings?.provider;
+      const decisionLabel = provider === 'gemini'
+        ? 'Router: Decisions API (gemini-decision-2)'
+        : provider === 'openai'
+          ? 'Router: Decisions API (gpt-6-luna)'
+          : 'Router: Decisions API';
+      if (modeSelect.options?.[0]) modeSelect.options[0].textContent = decisionLabel;
+      modeSelect.value = meeting.decisionMode === 'llm' ? 'llm' : 'decision';
+    }
+  }
+
+  async function saveMeetingDecisionMode() {
+    const modeSelect = $('meeting-decision-mode');
+    if (!modeSelect) return;
+    const requested = modeSelect.value === 'llm' ? 'llm' : 'decision';
+    const previous = state.meeting.decisionMode;
+    if (requested === previous) return;
+    state.meeting.decisionMode = requested;
+    renderCopilotToggles();
+    if (typeof api.saveSettings !== 'function') return;
+    try {
+      const updated = await api.saveSettings({ meetingDecisionMode: requested });
+      if (updated && typeof updated === 'object') {
+        state.settings = { ...state.settings, ...updated };
+        if (updated.meetingDecisionMode === 'llm' || updated.meetingDecisionMode === 'decision') {
+          state.meeting.decisionMode = updated.meetingDecisionMode;
+        }
+      }
+      renderCopilotToggles();
+    } catch (error) {
+      state.meeting.decisionMode = previous;
+      renderCopilotToggles();
+      setMeetingError(error);
+    }
+  }
+
+  async function toggleCopilotSetting(stateKey, settingKey) {
+    const meeting = state.meeting;
+    const previous = meeting[stateKey];
+    const next = !previous;
+    meeting[stateKey] = next;
+    renderCopilotToggles();
+    if (typeof api.saveSettings !== 'function') return;
+    try {
+      const updated = await api.saveSettings({ [settingKey]: next });
+      if (updated && typeof updated === 'object') {
+        state.settings = { ...state.settings, ...updated };
+        if (typeof updated[settingKey] === 'boolean') meeting[stateKey] = updated[settingKey];
+      }
+      renderCopilotToggles();
+    } catch (error) {
+      meeting[stateKey] = previous;
+      renderCopilotToggles();
+      setMeetingError(error);
+    }
+  }
+
+  function renderLiveAssist() {
+    const card = $('meeting-assist-card');
+    if (!card) return;
+    const assist = state.meeting.assist;
+    if (!assist || assist.dismissed) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    const badge = $('meeting-assist-badge');
+    if (badge) {
+      const conf = Number.isFinite(Number(assist.confidence)) ? ` · ${Math.round(Number(assist.confidence))}%` : '';
+      badge.textContent = assist.streaming ? `ANALYZING QUESTION${conf}` : `QUESTION DETECTED${conf}`;
+    }
+    const category = $('meeting-assist-category');
+    if (category) category.textContent = assist.category || 'technical';
+    const question = $('meeting-assist-question');
+    if (question) {
+      const translatedQ = assist.segmentId ? state.meeting.translations.get(assist.segmentId) : '';
+      question.textContent = translatedQ
+        ? `${assist.question || ''} (EN: ${translatedQ})`
+        : (assist.question || '');
+    }
+
+    const pointsList = $('meeting-assist-points');
+    const streamEl = $('meeting-assist-stream');
+    if (pointsList && streamEl) {
+      pointsList.replaceChildren();
+      if (Array.isArray(assist.talkingPoints) && assist.talkingPoints.length > 0) {
+        pointsList.hidden = false;
+        streamEl.hidden = true;
+        streamEl.textContent = '';
+        const translations = Array.isArray(assist.talkingPointTranslations) ? assist.talkingPointTranslations : [];
+        for (let index = 0; index < assist.talkingPoints.length; index += 1) {
+          const point = assist.talkingPoints[index];
+          const translated = typeof translations[index] === 'string' ? translations[index].trim() : '';
+          const li = document.createElement('li');
+          if (translated) {
+            const primary = document.createElement('span');
+            primary.className = 'assist-point-text';
+            primary.textContent = point;
+            const enWrap = document.createElement('div');
+            enWrap.className = 'assist-point-translation';
+            const enBadge = document.createElement('span');
+            enBadge.className = 'transcript-en-badge';
+            enBadge.textContent = 'EN';
+            const enText = document.createElement('span');
+            enText.className = 'assist-point-en-text';
+            enText.textContent = translated;
+            enWrap.append(enBadge, enText);
+            li.append(primary, enWrap);
+          } else {
+            li.textContent = point;
+          }
+          pointsList.append(li);
+        }
+      } else {
+        pointsList.hidden = true;
+        streamEl.hidden = false;
+        streamEl.textContent = assist.streamText || 'Drafting talking points…';
+      }
+    }
+  }
+
+  async function copyLiveAssist() {
+    const assist = state.meeting.assist;
+    if (!assist) return;
+    const text = Array.isArray(assist.talkingPoints) && assist.talkingPoints.length
+      ? assist.talkingPoints.map((point) => `- ${point}`).join('\n')
+      : (assist.streamText || '');
+    if (!text) return;
+    try {
+      await navigator.clipboard?.writeText?.(text);
+      const btn = $('meeting-assist-copy');
+      if (btn) {
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 900);
+      }
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  }
+
+  function dismissLiveAssist() {
+    if (state.meeting.assist) {
+      state.meeting.assist.dismissed = true;
+      renderLiveAssist();
+    }
+  }
+
+  function renderRollingSummary() {
+    const summary = state.meeting.rollingSummary;
+    const empty = $('meeting-rolling-empty');
+    const kpGroup = $('meeting-rolling-keypoints-group');
+    const kpList = $('meeting-rolling-keypoints');
+    const decGroup = $('meeting-rolling-decisions-group');
+    const decList = $('meeting-rolling-decisions');
+    const updated = $('meeting-rolling-updated');
+
+    const keyPoints = Array.isArray(summary?.keyPoints) ? summary.keyPoints : [];
+    const decisions = Array.isArray(summary?.decisions) ? summary.decisions : [];
+    const hasContent = keyPoints.length > 0 || decisions.length > 0;
+
+    if (empty) empty.hidden = hasContent;
+    if (kpGroup && kpList) {
+      kpGroup.hidden = keyPoints.length === 0;
+      kpList.replaceChildren();
+      for (const item of keyPoints) {
+        const li = document.createElement('li');
+        li.textContent = item;
+        kpList.append(li);
+      }
+    }
+    if (decGroup && decList) {
+      decGroup.hidden = decisions.length === 0;
+      decList.replaceChildren();
+      for (const item of decisions) {
+        const li = document.createElement('li');
+        li.textContent = item;
+        decList.append(li);
+      }
+    }
+    if (updated) {
+      if (!summary?.updatedAt) {
+        updated.textContent = 'Waiting';
+      } else {
+        const elapsedSec = Math.max(0, Math.round((Date.now() - summary.updatedAt) / 1000));
+        updated.textContent = elapsedSec < 5 ? 'Updated just now' : `Updated ${elapsedSec}s ago`;
+      }
+    }
+  }
+
+  function renderRollingGlossary() {
+    const entries = Array.isArray(state.meeting.glossary) ? state.meeting.glossary : [];
+    const count = $('meeting-glossary-count');
+    const empty = $('meeting-glossary-empty');
+    const list = $('meeting-glossary-list');
+    if (count) count.textContent = String(entries.length);
+    if (empty) empty.hidden = entries.length > 0;
+    if (!list) return;
+    list.hidden = entries.length === 0;
+    list.replaceChildren();
+    for (const entry of entries) {
+      const row = document.createElement('div');
+      row.className = 'glossary-row';
+      const term = document.createElement('dt');
+      term.className = 'glossary-term';
+      term.textContent = entry.term || '';
+      const def = document.createElement('dd');
+      def.className = 'glossary-def';
+      def.textContent = entry.definition || '';
+      row.append(term, def);
+      list.append(row);
+    }
   }
 
   function renderMeetingControls() {
@@ -255,11 +522,12 @@
     const sherpaSelected = meeting.provider === 'sherpa';
     const hasSummary = Boolean(meeting.result || meeting.summaryFailed);
     const tabs = $('meeting-view-tabs');
+    const workspace = $('meeting-workspace');
     const transcriptSection = $('meeting-transcript-section');
-    const showTabs = Boolean(tabs && hasSummary);
-    const showingSummary = hasSummary && (!showTabs || meeting.view === 'summary');
+    const showingSummary = hasSummary && meeting.view === 'summary';
     $('meeting-panel').hidden = !meeting.open;
     $('meeting-panel').dataset.phase = meeting.phase;
+    $('meeting-panel').dataset.hasSummary = String(hasSummary);
     $('meeting-status').dataset.phase = meeting.phase;
     $('meeting-toggle').setAttribute('aria-expanded', String(meeting.open));
     $('meeting-toggle').setAttribute('aria-label', meeting.open ? 'Hide Meeting mode' : 'Show Meeting mode');
@@ -282,17 +550,25 @@
     $('meeting-model-progress').hidden = !meeting.modelDownloading;
     $('meeting-model-progress').value = meeting.modelDownloadPercent;
     $('meeting-model-status').textContent = meeting.modelDownloadStatus;
-    if (tabs) tabs.hidden = !showTabs;
-    if ($('meeting-tab-summary')) $('meeting-tab-summary').setAttribute('aria-selected', String(meeting.view === 'summary'));
-    if ($('meeting-tab-transcript')) $('meeting-tab-transcript').setAttribute('aria-selected', String(meeting.view !== 'summary'));
-    if (transcriptSection) transcriptSection.hidden = showTabs && meeting.view === 'summary';
+    if (tabs) tabs.hidden = false;
+    if ($('meeting-tab-summary')) {
+      $('meeting-tab-summary').hidden = !hasSummary;
+      $('meeting-tab-summary').setAttribute('aria-selected', String(meeting.view === 'summary'));
+    }
+    if ($('meeting-tab-transcript')) $('meeting-tab-transcript').setAttribute('aria-selected', String(meeting.view === 'transcript'));
+    if ($('meeting-tab-notes')) $('meeting-tab-notes').setAttribute('aria-selected', String(meeting.view === 'notes'));
+    if ($('meeting-body')) $('meeting-body').dataset.activeView = meeting.view;
+    if (workspace) workspace.hidden = showingSummary;
+    if (transcriptSection) transcriptSection.hidden = showingSummary;
     $('meeting-summary').hidden = !showingSummary;
     $('meeting-export').hidden = !meeting.exportAvailable;
     $('meeting-export').disabled = meeting.exporting;
+    renderCopilotToggles();
   }
 
   function resetMeetingTranscript() {
     state.meeting.segments.clear();
+    state.meeting.translations.clear();
     const transcript = $('meeting-transcript');
     transcript.replaceChildren();
     const empty = document.createElement('li');
@@ -310,10 +586,16 @@
     meeting.summaryFailed = false;
     meeting.exporting = false;
     meeting.view = 'transcript';
+    meeting.assist = null;
+    meeting.rollingSummary = { keyPoints: [], decisions: [], updatedAt: null };
+    meeting.glossary = [];
     $('meeting-summary-content').replaceChildren();
     setMeetingAudioLevel(0);
     clearMeetingError();
     resetMeetingTranscript();
+    renderLiveAssist();
+    renderRollingSummary();
+    renderRollingGlossary();
     updateMeetingDuration();
   }
 
@@ -365,9 +647,13 @@
           ? meeting.transcriptionConfigured
             ? ''
             : 'Gemini Live requires a Gemini API key in Pi authentication settings.'
-          : meeting.transcriptionConfigured
-            ? ''
-            : 'OpenAI Realtime requires an OpenAI API key in Pi authentication settings; Pi Codex OAuth alone is not sufficient.';
+          : provider === 'openai-whisper'
+            ? meeting.transcriptionConfigured
+              ? ''
+              : 'OpenAI Whisper requires an OpenAI API key in Pi authentication settings; Pi Codex OAuth alone is not sufficient.'
+            : meeting.transcriptionConfigured
+              ? ''
+              : 'OpenAI Realtime requires an OpenAI API key in Pi authentication settings; Pi Codex OAuth alone is not sufficient.';
       setMeetingStatus(meeting.transcriptionConfigured ? 'Ready to record' : provider === 'sherpa' ? 'Model required' : 'Not configured');
     } catch {
       if (request !== meeting.statusRequest || provider !== meeting.provider) return;
@@ -801,6 +1087,27 @@
     void prepareMeeting(attempt);
   }
 
+  function applySegmentTranslation(item, translationText) {
+    if (!item || !translationText) return;
+    const container = item.querySelector?.('.transcript-translation');
+    const enText = item.querySelector?.('.transcript-en-text');
+    if (container && enText) {
+      enText.textContent = translationText;
+      container.hidden = false;
+      item.dataset.translated = 'true';
+    }
+  }
+
+  function renderMeetingTranslation(event) {
+    if (event?.segmentId === undefined || event?.segmentId === null) return;
+    const segmentId = String(event.segmentId);
+    const translated = typeof event.text === 'string' ? event.text.trim() : '';
+    if (!translated) return;
+    state.meeting.translations.set(segmentId, translated);
+    const item = state.meeting.segments.get(segmentId);
+    if (item) applySegmentTranslation(item, translated);
+  }
+
   function renderMeetingTranscript(event) {
     if (event.segmentId === undefined || event.segmentId === null) return;
     const meeting = state.meeting;
@@ -812,9 +1119,21 @@
       item = document.createElement('li');
       const timestamp = document.createElement('time');
       timestamp.className = 'transcript-timestamp';
+      const content = document.createElement('div');
+      content.className = 'transcript-content';
       const text = document.createElement('span');
       text.className = 'transcript-text';
-      item.append(timestamp, text);
+      const translation = document.createElement('div');
+      translation.className = 'transcript-translation';
+      translation.hidden = true;
+      const enBadge = document.createElement('span');
+      enBadge.className = 'transcript-en-badge';
+      enBadge.textContent = 'EN';
+      const enText = document.createElement('span');
+      enText.className = 'transcript-en-text';
+      translation.append(enBadge, enText);
+      content.append(text, translation);
+      item.append(timestamp, content);
       meeting.segments.set(segmentId, item);
       transcript.append(item);
     }
@@ -825,6 +1144,13 @@
     item.dataset.timestampMs = String(Number.isFinite(timestampMs) ? timestampMs : 0);
     item.dataset.final = String(event.final === true);
     item.querySelector('.transcript-text').textContent = typeof event.text === 'string' ? event.text : '';
+    const knownTranslation = (typeof event.translationEn === 'string' && event.translationEn.trim())
+      || meeting.translations.get(segmentId)
+      || '';
+    if (knownTranslation) {
+      meeting.translations.set(segmentId, knownTranslation);
+      applySegmentTranslation(item, knownTranslation);
+    }
     const transcript = $('meeting-transcript');
     if (transcript && typeof transcript.scrollHeight === 'number') {
       transcript.scrollTop = transcript.scrollHeight;
@@ -915,6 +1241,18 @@
     if (!meeting.segments.size && Array.isArray(meeting.result?.transcript)) {
       for (const segment of meeting.result.transcript) renderMeetingTranscript({ ...segment, final: true });
     }
+    if (Array.isArray(meeting.result?.glossary) && meeting.result.glossary.length && !meeting.glossary.length) {
+      meeting.glossary = meeting.result.glossary.map((entry) => ({ ...entry }));
+      renderRollingGlossary();
+    }
+    if (meeting.result?.rollingSummary && !meeting.rollingSummary?.updatedAt) {
+      meeting.rollingSummary = {
+        keyPoints: Array.isArray(meeting.result.rollingSummary.keyPoints) ? [...meeting.result.rollingSummary.keyPoints] : [],
+        decisions: Array.isArray(meeting.result.rollingSummary.decisions) ? [...meeting.result.rollingSummary.decisions] : [],
+        updatedAt: meeting.result.rollingSummary.updatedAt || Date.now()
+      };
+      renderRollingSummary();
+    }
     renderMeetingSummary(meeting.result);
     meeting.view = 'summary';
     meeting.phase = 'completed';
@@ -941,6 +1279,72 @@
       }
     } else if (event.type === 'transcript') {
       renderMeetingTranscript(event);
+    } else if (event.type === 'translation') {
+      renderMeetingTranslation(event);
+      if (meeting.assist && event.segmentId && meeting.assist.segmentId === event.segmentId) {
+        renderLiveAssist();
+      }
+    } else if (event.type === 'assist-started') {
+      meeting.assist = {
+        assistId: event.assistId || '',
+        segmentId: event.segmentId || '',
+        question: event.question || '',
+        category: event.category || 'technical',
+        confidence: event.confidence,
+        streamText: '',
+        talkingPoints: [],
+        talkingPointTranslations: [],
+        streaming: true,
+        dismissed: false
+      };
+      renderLiveAssist();
+    } else if (event.type === 'assist-delta') {
+      if (meeting.assist && (!event.assistId || meeting.assist.assistId === event.assistId)) {
+        meeting.assist.streamText += event.delta || '';
+        renderLiveAssist();
+      }
+    } else if (event.type === 'assist-completed') {
+      if (!meeting.assist || !event.assistId || meeting.assist.assistId === event.assistId) {
+        const wasDismissed = Boolean(meeting.assist?.assistId === event.assistId && meeting.assist?.dismissed);
+        meeting.assist = {
+          assistId: event.assistId || meeting.assist?.assistId || '',
+          segmentId: event.segmentId || meeting.assist?.segmentId || '',
+          question: event.question || meeting.assist?.question || '',
+          category: event.category || meeting.assist?.category || 'technical',
+          confidence: event.confidence ?? meeting.assist?.confidence,
+          streamText: event.text || meeting.assist?.streamText || '',
+          talkingPoints: Array.isArray(event.talkingPoints) ? [...event.talkingPoints] : [],
+          talkingPointTranslations: Array.isArray(event.talkingPointTranslations) ? [...event.talkingPointTranslations] : [],
+          streaming: false,
+          dismissed: wasDismissed
+        };
+        renderLiveAssist();
+      }
+    } else if (event.type === 'assist-failed') {
+      if (!meeting.assist || !event.assistId || meeting.assist.assistId === event.assistId) {
+        const wasDismissed = Boolean(meeting.assist?.assistId === event.assistId && meeting.assist?.dismissed);
+        meeting.assist = {
+          assistId: event.assistId || meeting.assist?.assistId || '',
+          question: event.question || meeting.assist?.question || '',
+          category: event.category || meeting.assist?.category || 'technical',
+          confidence: event.confidence ?? meeting.assist?.confidence,
+          streamText: event.message || 'Could not generate talking points.',
+          talkingPoints: [],
+          streaming: false,
+          dismissed: wasDismissed
+        };
+        renderLiveAssist();
+      }
+    } else if (event.type === 'rolling-summary') {
+      meeting.rollingSummary = {
+        keyPoints: Array.isArray(event.keyPoints) ? [...event.keyPoints] : [],
+        decisions: Array.isArray(event.decisions) ? [...event.decisions] : [],
+        updatedAt: Number.isFinite(Number(event.updatedAt)) ? Number(event.updatedAt) : Date.now()
+      };
+      renderRollingSummary();
+    } else if (event.type === 'rolling-glossary') {
+      meeting.glossary = Array.isArray(event.entries) ? event.entries.map((entry) => ({ ...entry })) : [];
+      renderRollingGlossary();
     } else if (event.type === 'progress') {
       const durationMs = Number(event.durationMs);
       if (Number.isFinite(durationMs)) {
@@ -1088,6 +1492,7 @@
   function openSettings() {
     $('settings-drawer').hidden = false;
     void loadSettings();
+    void loadKnowledgeBase();
   }
   async function quitApplication() {
     try {
@@ -1208,6 +1613,10 @@
     const settings = await api.getSettings();
     state.settings = settings;
     state.meeting.provider = resolveMeetingTranscriptionProvider(settings);
+    state.meeting.decisionMode = settings.meetingDecisionMode === 'llm' ? 'llm' : 'decision';
+    if (typeof settings.meetingLiveTranslation === 'boolean') state.meeting.liveTranslation = settings.meetingLiveTranslation;
+    if (typeof settings.meetingLiveAssist === 'boolean') state.meeting.liveAssist = settings.meetingLiveAssist;
+    if (typeof settings.meetingRollingNotes === 'boolean') state.meeting.rollingNotes = settings.meetingRollingNotes;
     renderMeetingProviderOptions();
     updateMeetingDisclosure();
     renderMeetingControls();
@@ -1215,10 +1624,12 @@
     clearApiKeyInput();
     renderAuthStatus(settings.provider, settings.auth);
     await loadModelOptions(settings.provider, settings.model);
+    if ($('reasoning-select')) $('reasoning-select').value = settings.reasoningLevel || 'default';
     $('skill-select').value = settings.skill;
     $('language-input').value = settings.language;
     $('presentation-mode').checked = settings.presentationMode;
     $('voice-confirmation').checked = settings.voiceConfirmation;
+    if ($('settings-kb-general')) $('settings-kb-general').checked = settings.knowledgeBaseGeneral !== false;
     $('skill-label').textContent = settings.skill;
     $('language-label').textContent = settings.language;
     try {
@@ -1304,11 +1715,15 @@
       const patch = {
         provider: nextProvider,
         model: $('model-select').value,
+        reasoningLevel: $('reasoning-select')?.value || 'default',
         skill: $('skill-select').value,
         language: $('language-input').value,
         presentationMode: $('presentation-mode').checked,
         voiceConfirmation: $('voice-confirmation').checked
       };
+      if ($('settings-kb-general')) {
+        patch.knowledgeBaseGeneral = $('settings-kb-general').checked;
+      }
       if (!meetingBusy) {
         if (nextProvider === 'gemini' && state.meeting.provider !== 'sherpa') {
           patch.meetingTranscriptionProvider = 'gemini';
@@ -1334,7 +1749,278 @@
     }
   });
 
+  function kbBridgeAvailable() {
+    return typeof api.getKnowledgeBase === 'function'
+      && typeof api.saveKnowledgeProfile === 'function';
+  }
+
+  function setKbError(error) {
+    const node = $('kb-error');
+    if (!node) return;
+    const raw = typeof error === 'string' ? error : error?.message || 'Knowledge Base action failed.';
+    const message = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '');
+    node.textContent = message;
+    node.hidden = !message;
+  }
+
+  function setKbStatus(message) {
+    const node = $('kb-status');
+    if (node) node.textContent = message || '';
+  }
+
+  function formatKbBytes(bytes) {
+    const value = Math.max(0, Number(bytes) || 0);
+    return value >= 1024 ? `${(value / 1024).toFixed(1)} KB` : `${value} B`;
+  }
+
+  function applyKbState(kbState) {
+    if (!kbState || typeof kbState !== 'object') return;
+    state.kb.loaded = true;
+    state.kb.enabled = kbState.enabled !== false;
+    state.kb.activeProfileId = kbState.activeProfileId || null;
+    state.kb.profiles = Array.isArray(kbState.profiles) ? kbState.profiles : [];
+    state.kb.documents = Array.isArray(kbState.documents) ? kbState.documents : [];
+    if (state.kb.editingProfileId && !state.kb.profiles.some((p) => p.id === state.kb.editingProfileId)) {
+      state.kb.editingProfileId = state.kb.activeProfileId;
+    } else if (state.kb.editingProfileId === null && state.kb.activeProfileId) {
+      state.kb.editingProfileId = state.kb.activeProfileId;
+    }
+    renderKnowledgeBase();
+  }
+
+  function renderKnowledgeBase() {
+    const kb = state.kb;
+    const activeProfile = kb.profiles.find((p) => p.id === kb.activeProfileId) || null;
+    const chip = $('meeting-kb-toggle');
+    if (chip) {
+      const docCount = activeProfile?.documentIds?.length || 0;
+      const chipActive = Boolean(kb.enabled && activeProfile);
+      chip.dataset.active = String(chipActive);
+      chip.setAttribute('aria-expanded', String(kb.open));
+      chip.textContent = chipActive
+        ? `KB: ${activeProfile.name}${docCount ? ` · ${docCount} ${docCount === 1 ? 'doc' : 'docs'}` : ''}`
+        : 'KB: Off';
+    }
+
+    const settingsSummary = $('settings-kb-summary');
+    if (settingsSummary) {
+      if (!kb.enabled) {
+        settingsSummary.textContent = 'Off';
+      } else if (!activeProfile) {
+        settingsSummary.textContent = 'Enabled · No active profile';
+      } else {
+        const docCount = activeProfile.documentIds?.length || 0;
+        const docText = docCount ? ` · ${docCount} ${docCount === 1 ? 'doc' : 'docs'}` : '';
+        settingsSummary.textContent = `Active: ${activeProfile.name}${docText}`;
+      }
+    }
+
+    const drawer = $('kb-drawer');
+    if (!drawer) return;
+    drawer.hidden = !kb.open;
+    if ($('kb-enabled')) $('kb-enabled').checked = kb.enabled;
+
+    const select = $('kb-profile-select');
+    if (select) {
+      const options = kb.profiles.length
+        ? kb.profiles.map((profile) => modelOption(profile.id, profile.name))
+        : [modelOption('', 'No profiles yet')];
+      select.replaceChildren(...options);
+      select.value = kb.editingProfileId || '';
+      select.disabled = !kb.profiles.length;
+    }
+
+    const editing = kb.profiles.find((p) => p.id === kb.editingProfileId) || null;
+    if ($('kb-delete-profile')) $('kb-delete-profile').hidden = !editing;
+    if ($('kb-profile-name')) $('kb-profile-name').value = editing?.name || '';
+    if ($('kb-profile-role')) $('kb-profile-role').value = editing?.role || '';
+    if ($('kb-profile-context')) $('kb-profile-context').value = editing?.context || '';
+    if ($('kb-profile-style')) $('kb-profile-style').value = editing?.responseStyle || '';
+
+    const docsSection = $('kb-docs-section');
+    const docList = $('kb-doc-list');
+    if (docsSection && docList) {
+      docsSection.hidden = !editing;
+      docList.replaceChildren();
+      if (editing) {
+        const docsById = new Map(kb.documents.map((doc) => [doc.id, doc]));
+        const profileDocs = editing.documentIds.map((id) => docsById.get(id)).filter(Boolean);
+        if (!profileDocs.length) {
+          const empty = document.createElement('li');
+          empty.className = 'capability-note';
+          empty.textContent = 'No documents or notes attached to this profile yet.';
+          docList.append(empty);
+        } else {
+          for (const doc of profileDocs) {
+            const item = document.createElement('li');
+            item.className = 'kb-doc-item';
+            const meta = document.createElement('span');
+            meta.className = 'kb-doc-meta';
+            meta.textContent = doc.title;
+            const size = document.createElement('span');
+            size.className = 'kb-doc-size';
+            size.textContent = formatKbBytes(doc.sizeBytes);
+            const remove = document.createElement('button');
+            remove.className = 'icon-button';
+            remove.type = 'button';
+            remove.textContent = 'Remove';
+            remove.addEventListener('click', () => void deleteKnowledgeDoc(editing.id, doc.id));
+            item.append(meta, size, remove);
+            docList.append(item);
+          }
+        }
+      }
+    }
+  }
+
+  async function loadKnowledgeBase() {
+    if (!kbBridgeAvailable()) return;
+    try {
+      const kbState = await api.getKnowledgeBase();
+      applyKbState(kbState);
+    } catch {
+      // Knowledge Base chip stays Off if unavailable.
+    }
+  }
+
+  function openKnowledgeBase() {
+    state.kb.open = true;
+    setKbError('');
+    setKbStatus('');
+    renderKnowledgeBase();
+    void loadKnowledgeBase();
+  }
+
+  function closeKnowledgeBase() {
+    state.kb.open = false;
+    setKbError('');
+    renderKnowledgeBase();
+  }
+
+  async function toggleKnowledgeEnabled() {
+    if (!kbBridgeAvailable()) return;
+    setKbError('');
+    try {
+      const next = await api.setKnowledgeEnabled({ enabled: Boolean($('kb-enabled')?.checked) });
+      applyKbState(next);
+    } catch (error) {
+      setKbError(error);
+      renderKnowledgeBase();
+    }
+  }
+
+  async function selectKnowledgeProfile() {
+    const profileId = $('kb-profile-select')?.value || '';
+    if (!profileId || !kbBridgeAvailable()) return;
+    setKbError('');
+    state.kb.editingProfileId = profileId;
+    try {
+      const next = await api.setActiveKnowledgeProfile({ profileId });
+      applyKbState(next);
+    } catch (error) {
+      setKbError(error);
+    }
+  }
+
+  function startNewKnowledgeProfile() {
+    state.kb.editingProfileId = '';
+    setKbError('');
+    setKbStatus('Creating a new profile…');
+    renderKnowledgeBase();
+    $('kb-profile-name')?.focus?.();
+  }
+
+  async function saveKnowledgeProfile(event) {
+    event?.preventDefault?.();
+    if (!kbBridgeAvailable()) return;
+    setKbError('');
+    const payload = {
+      name: $('kb-profile-name')?.value || '',
+      role: $('kb-profile-role')?.value || '',
+      context: $('kb-profile-context')?.value || '',
+      responseStyle: $('kb-profile-style')?.value || ''
+    };
+    if (state.kb.editingProfileId) payload.id = state.kb.editingProfileId;
+    try {
+      const result = await api.saveKnowledgeProfile(payload);
+      state.kb.editingProfileId = result?.profileId || state.kb.editingProfileId;
+      applyKbState(result?.state);
+      setKbStatus('Profile saved.');
+    } catch (error) {
+      setKbError(error);
+    }
+  }
+
+  async function deleteKnowledgeProfile() {
+    const profileId = state.kb.editingProfileId;
+    if (!profileId || !kbBridgeAvailable()) return;
+    setKbError('');
+    try {
+      const next = await api.deleteKnowledgeProfile({ profileId });
+      state.kb.editingProfileId = next?.activeProfileId || null;
+      applyKbState(next);
+      setKbStatus('Profile deleted.');
+    } catch (error) {
+      setKbError(error);
+    }
+  }
+
+  async function importKnowledgeFile() {
+    const profileId = state.kb.editingProfileId;
+    if (!profileId || typeof api.importKnowledgeFile !== 'function') return;
+    setKbError('');
+    try {
+      const result = await api.importKnowledgeFile({ profileId });
+      if (result?.state) applyKbState(result.state);
+      if (!result?.cancelled) setKbStatus('Document imported.');
+    } catch (error) {
+      setKbError(error);
+    }
+  }
+
+  async function addKnowledgeNote(event) {
+    event?.preventDefault?.();
+    const profileId = state.kb.editingProfileId;
+    if (!profileId || typeof api.addKnowledgeNote !== 'function') return;
+    setKbError('');
+    try {
+      const result = await api.addKnowledgeNote({
+        profileId,
+        title: $('kb-note-title')?.value || '',
+        content: $('kb-note-content')?.value || ''
+      });
+      if ($('kb-note-title')) $('kb-note-title').value = '';
+      if ($('kb-note-content')) $('kb-note-content').value = '';
+      if (result?.state) applyKbState(result.state);
+      setKbStatus('Note added.');
+    } catch (error) {
+      setKbError(error);
+    }
+  }
+
+  async function deleteKnowledgeDoc(profileId, docId) {
+    if (!profileId || !docId || typeof api.deleteKnowledgeDoc !== 'function') return;
+    setKbError('');
+    try {
+      const next = await api.deleteKnowledgeDoc({ profileId, docId });
+      applyKbState(next);
+      setKbStatus('Document removed.');
+    } catch (error) {
+      setKbError(error);
+    }
+  }
+
   $('meeting-toggle').addEventListener('click', () => setMeetingPanelOpen(!state.meeting.open));
+  $('meeting-kb-toggle')?.addEventListener('click', () => (state.kb.open ? closeKnowledgeBase() : openKnowledgeBase()));
+  $('settings-kb-manage')?.addEventListener('click', openKnowledgeBase);
+  $('kb-close')?.addEventListener('click', closeKnowledgeBase);
+  $('kb-enabled')?.addEventListener('change', () => void toggleKnowledgeEnabled());
+  $('kb-profile-select')?.addEventListener('change', () => void selectKnowledgeProfile());
+  $('kb-new-profile')?.addEventListener('click', startNewKnowledgeProfile);
+  $('kb-delete-profile')?.addEventListener('click', () => void deleteKnowledgeProfile());
+  $('kb-profile-form')?.addEventListener('submit', (event) => void saveKnowledgeProfile(event));
+  $('kb-import-file')?.addEventListener('click', () => void importKnowledgeFile());
+  $('kb-note-form')?.addEventListener('submit', (event) => void addKnowledgeNote(event));
   $('meeting-transcription-provider').addEventListener('change', () => void saveMeetingTranscriptionProvider());
   $('meeting-model-download').addEventListener('click', () => void downloadMeetingModel());
   $('meeting-hide').addEventListener('click', () => setMeetingPanelOpen(false));
@@ -1343,6 +2029,13 @@
   $('meeting-export').addEventListener('click', () => void exportMeeting());
   $('meeting-tab-summary')?.addEventListener('click', () => setMeetingView('summary'));
   $('meeting-tab-transcript')?.addEventListener('click', () => setMeetingView('transcript'));
+  $('meeting-tab-notes')?.addEventListener('click', () => setMeetingView('notes'));
+  $('meeting-toggle-translation')?.addEventListener('click', () => void toggleCopilotSetting('liveTranslation', 'meetingLiveTranslation'));
+  $('meeting-toggle-assist')?.addEventListener('click', () => void toggleCopilotSetting('liveAssist', 'meetingLiveAssist'));
+  $('meeting-toggle-rolling')?.addEventListener('click', () => void toggleCopilotSetting('rollingNotes', 'meetingRollingNotes'));
+  $('meeting-decision-mode')?.addEventListener('change', () => void saveMeetingDecisionMode());
+  $('meeting-assist-copy')?.addEventListener('click', () => void copyLiveAssist());
+  $('meeting-assist-dismiss')?.addEventListener('click', dismissLiveAssist);
   if (typeof api.onMeetingEvent === 'function') api.onMeetingEvent(handleMeetingEvent);
   api.onEvent(handleEvent);
   api.onStateChange((change) => {
@@ -1360,5 +2053,10 @@
   });
   updateMeetingDisclosure();
   renderMeetingControls();
+  renderLiveAssist();
+  renderRollingSummary();
+  renderRollingGlossary();
+  renderKnowledgeBase();
   void loadSettings().then(loadMeetingStatus, loadMeetingStatus);
+  void loadKnowledgeBase();
 })();

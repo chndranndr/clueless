@@ -32,7 +32,15 @@ const IPC_CHANNELS = Object.freeze({
   exportMeeting: 'clueless:meeting-export',
   downloadSherpaModel: 'clueless:meeting-download-sherpa-model',
   meetingEvent: 'clueless:meeting-event',
-  meetingCaptureDiagnostic: 'clueless:meeting-capture-diagnostic'
+  meetingCaptureDiagnostic: 'clueless:meeting-capture-diagnostic',
+  kbGet: 'clueless:kb-get',
+  kbSetEnabled: 'clueless:kb-set-enabled',
+  kbSetActive: 'clueless:kb-set-active',
+  kbSaveProfile: 'clueless:kb-save-profile',
+  kbDeleteProfile: 'clueless:kb-delete-profile',
+  kbAddNote: 'clueless:kb-add-note',
+  kbImportFile: 'clueless:kb-import-file',
+  kbDeleteDoc: 'clueless:kb-delete-doc'
 });
 
 function createId(prefix) {
@@ -124,6 +132,22 @@ function assertMeetingSender(event, overlayController) {
   return sender;
 }
 
+function validateAllowedFields(payload, allowed, required = []) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Knowledge Base IPC payload must be an object');
+  }
+  const keys = Reflect.ownKeys(payload);
+  if (keys.some((key) => typeof key !== 'string' || !allowed.includes(key))) {
+    throw new Error('Knowledge Base IPC payload has invalid fields');
+  }
+  for (const field of required) {
+    if (!Object.prototype.hasOwnProperty.call(payload, field)) {
+      throw new Error(`Knowledge Base IPC payload missing required field: ${field}`);
+    }
+  }
+  return payload;
+}
+
 function registerIpcHandlers(options) {
   const {
     ipcMain,
@@ -135,7 +159,10 @@ function registerIpcHandlers(options) {
     promptCatalog,
     capabilitiesProvider,
     overlayController,
-    meetingService
+    meetingService,
+    knowledgeStore,
+    dialog,
+    ownerWindow
   } = options;
   if (!ipcMain || !app || typeof app.quit !== 'function' || !gateway || !captureService || !settingsStore || !sessionStore || !promptCatalog) {
     throw new Error('IPC registration requires main-process services');
@@ -154,21 +181,36 @@ function registerIpcHandlers(options) {
   const sendState = (event, payload) => {
     if (!event.sender.isDestroyed?.()) event.sender.send(IPC_CHANNELS.state, payload);
   };
-  const decorateRequest = (payload, internal = false) => {
+  const decorateRequest = async (payload, internal = false) => {
     validateRequest(payload);
     if (!internal && payload.image?.data) throw new Error('Renderer image payloads are not accepted');
     const publicSettings = settingsStore.getPublicSettings();
     const sessionId = payload.sessionId;
     const history = payload.contextPolicy === 'none' ? [] : sessionStore.getHistory(sessionId);
-    const systemPrompt = promptCatalog.getSkillPrompt(payload.skill || publicSettings.skill, payload.language || publicSettings.language);
+    const baseSystemPrompt = promptCatalog.getSkillPrompt(payload.skill || publicSettings.skill, payload.language || publicSettings.language);
+    const baseContextText = payload.contextText || buildContextText(history);
+    let kbPromptContext = '';
+    if (publicSettings.knowledgeBaseGeneral !== false && knowledgeStore && typeof knowledgeStore.buildContextForQuery === 'function') {
+      const query = [payload.text, baseContextText].filter(Boolean).join('\n').trim();
+      try {
+        const kbResult = await knowledgeStore.buildContextForQuery(query);
+        if (kbResult?.promptContext) kbPromptContext = kbResult.promptContext;
+      } catch {
+        // Knowledge Base read failures must never block general prompts or captures.
+      }
+    }
+    const systemPrompt = kbPromptContext
+      ? `${baseSystemPrompt}\n\nUser Knowledge Base (use this context when relevant and follow any preferred response style; do not invent facts not supported by it):\n${kbPromptContext}`
+      : baseSystemPrompt;
     const request = {
       ...payload,
       provider: payload.provider || publicSettings.provider,
       model: payload.model || publicSettings.model,
+      reasoningLevel: payload.reasoningLevel || publicSettings.reasoningLevel,
       skill: payload.skill || publicSettings.skill,
       language: payload.language || publicSettings.language,
       systemPrompt,
-      contextText: payload.contextText || buildContextText(history)
+      contextText: baseContextText
     };
     validateRequest(request);
     return request;
@@ -202,7 +244,7 @@ function registerIpcHandlers(options) {
   };
 
   handle(IPC_CHANNELS.prompt, async (event, payload) => {
-    const request = decorateRequest(payload);
+    const request = await decorateRequest(payload);
     await dispatch(event, request);
     return { requestId: request.requestId, sessionId: request.sessionId };
   });
@@ -220,7 +262,7 @@ function registerIpcHandlers(options) {
       const captured = source === 'display'
         ? await captureService.captureDisplay(captureOptions)
         : await captureService.captureArea(captureOptions);
-      const request = decorateRequest({
+      const request = await decorateRequest({
         ...captured,
         requestId,
         sessionId,
@@ -377,6 +419,55 @@ function registerIpcHandlers(options) {
       logger.info('meeting_capture_diagnostic', validateMeetingCaptureDiagnostic(payload));
       return { reported: true };
     });
+  }
+  if (knowledgeStore) {
+    const kbInvoke = (channel, allowed, required, operation) => handle(channel, async (event, payload) => {
+      assertMeetingSender(event, overlayController);
+      if (!allowed.length) {
+        if (payload !== undefined) throw new Error('Knowledge Base IPC payload is not accepted');
+        return operation({});
+      }
+      return operation(validateAllowedFields(payload, allowed, required));
+    });
+    kbInvoke(IPC_CHANNELS.kbGet, [], [], () => knowledgeStore.getState());
+    kbInvoke(IPC_CHANNELS.kbSetEnabled, ['enabled'], ['enabled'], ({ enabled }) => knowledgeStore.setEnabled(enabled));
+    kbInvoke(IPC_CHANNELS.kbSetActive, ['profileId'], ['profileId'], ({ profileId }) => knowledgeStore.setActiveProfile(profileId));
+    kbInvoke(
+      IPC_CHANNELS.kbSaveProfile,
+      ['id', 'name', 'role', 'context', 'responseStyle'],
+      ['name'],
+      (profile) => knowledgeStore.saveProfile(profile)
+    );
+    kbInvoke(IPC_CHANNELS.kbDeleteProfile, ['profileId'], ['profileId'], ({ profileId }) => knowledgeStore.deleteProfile(profileId));
+    kbInvoke(
+      IPC_CHANNELS.kbAddNote,
+      ['profileId', 'title', 'content'],
+      ['profileId', 'title', 'content'],
+      (note) => knowledgeStore.addNote(note)
+    );
+    kbInvoke(IPC_CHANNELS.kbImportFile, ['profileId'], ['profileId'], async ({ profileId }) => {
+      if (!dialog?.showOpenDialog) {
+        const error = new Error('File import dialog is unavailable.');
+        error.code = 'KB_IMPORT_UNAVAILABLE';
+        error.retryable = false;
+        throw error;
+      }
+      const dialogOptions = {
+        title: 'Import knowledge file',
+        properties: ['openFile'],
+        filters: [{ name: 'Knowledge files', extensions: ['md', 'txt', 'json'] }]
+      };
+      const owner = typeof ownerWindow === 'function' ? ownerWindow() : overlayController?.getWindow?.();
+      const result = owner
+        ? await dialog.showOpenDialog(owner, dialogOptions)
+        : await dialog.showOpenDialog(dialogOptions);
+      if (result?.canceled || !Array.isArray(result?.filePaths) || !result.filePaths[0]) {
+        return { cancelled: true, state: knowledgeStore.getState() };
+      }
+      const imported = await knowledgeStore.importDocumentFile({ profileId, filePath: result.filePaths[0] });
+      return { cancelled: false, ...imported };
+    });
+    kbInvoke(IPC_CHANNELS.kbDeleteDoc, ['profileId', 'docId'], ['profileId', 'docId'], (payload) => knowledgeStore.deleteDocument(payload));
   }
 
   return () => {

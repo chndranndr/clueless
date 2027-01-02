@@ -12,7 +12,11 @@ const { OverlayController } = require('./overlay-controller');
 const { registerShortcuts, unregisterShortcuts } = require('./shortcuts');
 const { MeetingService } = require('../services/meeting-service');
 const { MeetingStore } = require('../services/meeting-store');
+const { KnowledgeStore } = require('../services/knowledge-store');
+const { GeminiDecisionsRouter } = require('../services/gemini-decisions-router');
+const { MeetingCopilotService } = require('../services/meeting-copilot-service');
 const { TranscriptionService } = require('../services/transcription-service');
+const { WhisperTranscriptionService } = require('../services/whisper-transcription-service');
 const { GeminiTranscriptionService } = require('../services/gemini-transcription-service');
 const { SherpaTranscriptionService } = require('../services/sherpa-transcription-service');
 
@@ -202,8 +206,13 @@ function createApplication(explicitElectron, options = {}) {
     settingsStore
   });
   const meetingStore = options.meetingStore || new MeetingStore({ userDataPath: settingsStore.userDataPath || app.getPath?.('userData') });
+  const knowledgeStore = options.knowledgeStore || new KnowledgeStore({ userDataPath: settingsStore.userDataPath || app.getPath?.('userData') });
   const transcriptionService = options.transcriptionService || new TranscriptionService({
     ...options.transcriptionOptions,
+    resolveApiKey: () => gateway.getOpenAiApiKey()
+  });
+  const whisperTranscriptionService = options.whisperTranscriptionService || new WhisperTranscriptionService({
+    ...options.whisperTranscriptionOptions,
     resolveApiKey: () => gateway.getOpenAiApiKey()
   });
   const geminiTranscriptionService = options.geminiTranscriptionService || new GeminiTranscriptionService({
@@ -214,15 +223,26 @@ function createApplication(explicitElectron, options = {}) {
     ...options.sherpaTranscriptionOptions,
     userDataPath: settingsStore.userDataPath || app.getPath?.('userData')
   });
+  const meetingCopilotService = options.meetingCopilotService || new MeetingCopilotService({
+    gateway,
+    settingsStore,
+    knowledgeStore,
+    router: options.decisionsRouter || new GeminiDecisionsRouter({
+      resolveApiKey: () => gateway.getGeminiApiKey(),
+      resolveOpenAiApiKey: () => gateway.getOpenAiApiKey()
+    })
+  });
   const meetingService = options.meetingService || new MeetingService({
     transcriptionProviders: {
       openai: transcriptionService,
+      'openai-whisper': whisperTranscriptionService,
       gemini: geminiTranscriptionService,
       sherpa: sherpaTranscriptionService
     },
     meetingStore,
     gateway,
     settingsStore,
+    copilotService: meetingCopilotService,
     dialog: electron.dialog,
     app,
     ownerWindow: () => overlayController.getWindow()
@@ -255,6 +275,9 @@ function createApplication(explicitElectron, options = {}) {
       overlayController,
       capabilitiesProvider: () => getPlatformCapabilities({ electron }),
       meetingService,
+      knowledgeStore,
+      dialog: electron.dialog,
+      ownerWindow: () => overlayController.getWindow()
     });
     mediaSession = configureMediaSession({ electron, overlayController });
     shortcutStatus = registerShortcuts({
@@ -300,7 +323,10 @@ function createApplication(explicitElectron, options = {}) {
     overlayController,
     initialize,
     meetingStore,
+    knowledgeStore,
+    meetingCopilotService,
     transcriptionService,
+    whisperTranscriptionService,
     geminiTranscriptionService,
     sherpaTranscriptionService,
     meetingService,

@@ -127,7 +127,7 @@ test('meeting lifecycle streams transcript, summarizes, persists, exports, and a
   );
   await service.beginMeetingCapture({ meetingId });
   const socket = FakeWebSocket.instances.at(-1);
-  assert.equal(socket.url, 'wss://api.openai.com/v1/realtime?model=gpt-live-transcribe');
+  assert.equal(socket.url, 'wss://api.openai.com/v1/realtime?intent=transcription');
   assert.equal(socket.options.headers.Authorization, 'Bearer test-secret-token');
   assert.deepEqual(socket.sent[0], {
     type: 'session.update',
@@ -307,4 +307,77 @@ test('meeting keeps stable timestamp order and latest final text after late or c
   assert.deepEqual(events.map(e => e.segmentId), ['A','A','B','C','D','C','C','E','B','D','B','F','G']);
   assert.equal(events[0].final, false);
   assert.equal(events[10].text, '   ');
+});
+
+test('OpenAI Realtime falls back to gpt-4o-transcribe when gpt-live-transcribe is rejected and maps 401/403 to TRANSCRIPTION_AUTH', async () => {
+  const attemptedModels = [];
+  class FallbackWebSocket extends EventEmitter {
+    constructor(url, options) {
+      super();
+      this.url = url;
+      this.options = options;
+      this.readyState = 0;
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.emit('open');
+      });
+    }
+
+    send(raw) {
+      const event = JSON.parse(raw);
+      if (event.type === 'session.update') {
+        const model = event.session?.audio?.input?.transcription?.model;
+        attemptedModels.push(model);
+        if (model === 'gpt-live-transcribe') {
+          queueMicrotask(() => this.emit('message', Buffer.from(JSON.stringify({
+            type: 'error',
+            error: { code: 'model_not_found', message: 'The model gpt-live-transcribe does not exist.' }
+          }))));
+        } else {
+          queueMicrotask(() => this.emit('message', Buffer.from(JSON.stringify({ type: 'session.updated' }))));
+        }
+      }
+    }
+
+    close() {
+      this.readyState = 3;
+      queueMicrotask(() => this.emit('close'));
+    }
+
+    terminate() {
+      this.readyState = 3;
+    }
+  }
+
+  const service = new TranscriptionService({
+    resolveApiKey: async () => 'sk-test-fallback',
+    WebSocket: FallbackWebSocket,
+    connectTimeoutMs: 1000,
+    finalTimeoutMs: 1000
+  });
+  const session = await service.open();
+  assert.deepEqual(attemptedModels, ['gpt-live-transcribe', 'gpt-4o-transcribe']);
+  session.close();
+
+  class AuthFailWebSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 0;
+      queueMicrotask(() => this.emit('unexpected-response', {}, { statusCode: 401 }));
+    }
+
+    terminate() {
+      this.readyState = 3;
+    }
+  }
+
+  const authService = new TranscriptionService({
+    resolveApiKey: async () => 'sk-bad-key',
+    WebSocket: AuthFailWebSocket,
+    connectTimeoutMs: 1000
+  });
+  await assert.rejects(
+    authService.open(),
+    (error) => error.code === 'TRANSCRIPTION_AUTH' && error.retryable === false
+  );
 });

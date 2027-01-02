@@ -33,6 +33,7 @@
           </div>
         </div>
         <div class="meeting-header-right">
+          <button class="kb-chip" id="meeting-kb-toggle" type="button" title="Configure Knowledge Base" aria-label="Configure Knowledge Base" aria-controls="kb-drawer" aria-expanded="false">KB: Off</button>
           <output class="meeting-elapsed-value" id="meeting-duration" aria-label="Meeting elapsed time">00:00</output>
           <button class="icon-button" id="meeting-hide" type="button" aria-label="Hide Meeting mode">Hide</button>
         </div>
@@ -51,10 +52,21 @@
             <label for="meeting-transcription-provider">Transcription</label>
             <select id="meeting-transcription-provider" aria-describedby="meeting-disclosure">
               <option value="openai">OpenAI Realtime</option>
+              <option value="openai-whisper">OpenAI Whisper (whisper-1)</option>
               <option value="sherpa">Sherpa · Local EN</option>
             </select>
           </div>
         </div>
+        <div class="meeting-copilot-bar" aria-label="Meeting Copilot controls">
+          <button class="copilot-toggle" id="meeting-toggle-translation" type="button" aria-pressed="false" title="Translate non-English speech to English inline">EN Translate</button>
+          <button class="copilot-toggle" id="meeting-toggle-assist" type="button" aria-pressed="true" title="Detect questions and suggest talking points">Live Assist</button>
+          <button class="copilot-toggle" id="meeting-toggle-rolling" type="button" aria-pressed="true" title="Maintain live rolling summary and glossary">Rolling Notes</button>
+          <select class="copilot-select" id="meeting-decision-mode" aria-label="Meeting decision router" title="Choose between Decisions API and Standard LLM for question detection and routing">
+            <option value="decision">Router: Decisions API</option>
+            <option value="llm">Router: Standard LLM</option>
+          </select>
+        </div>
+
         <div class="meeting-actions">
           <button class="primary-button meeting-primary-action" id="meeting-start" type="button" aria-describedby="meeting-disclosure" disabled>Start Meeting</button>
           <button class="danger-button meeting-primary-action" id="meeting-stop" type="button" hidden>Stop Meeting</button>
@@ -73,20 +85,75 @@
       <p class="meeting-config-note" id="meeting-config-note" role="status">Checking transcription readiness…</p>
       <p class="meeting-error" id="meeting-error" role="alert" hidden></p>
 
-      <div class="meeting-view-tabs" id="meeting-view-tabs" role="tablist" aria-label="Meeting view" hidden>
-        <button class="meeting-tab" id="meeting-tab-summary" type="button" role="tab" aria-selected="true">Summary</button>
-        <button class="meeting-tab" id="meeting-tab-transcript" type="button" role="tab" aria-selected="false">Transcript</button>
+      <div class="meeting-view-tabs" id="meeting-view-tabs" role="tablist" aria-label="Meeting view">
+        <button class="meeting-tab" id="meeting-tab-transcript" type="button" role="tab" aria-selected="true">Live</button>
+        <button class="meeting-tab" id="meeting-tab-notes" type="button" role="tab" aria-selected="false">Notes</button>
+        <button class="meeting-tab" id="meeting-tab-summary" type="button" role="tab" aria-selected="false" hidden>Summary</button>
       </div>
 
-      <div class="meeting-body">
-        <section class="meeting-transcript-section" id="meeting-transcript-section" aria-labelledby="meeting-transcript-title">
-          <div class="meeting-section-heading">
-            <h3 id="meeting-transcript-title">Live transcript</h3>
+      <div class="meeting-body" id="meeting-body" data-active-view="transcript">
+        <div class="meeting-workspace" id="meeting-workspace">
+          <div class="meeting-col-left" id="meeting-col-left">
+            <section class="meeting-assist-card" id="meeting-assist-card" aria-label="Live Assist" hidden>
+              <div class="assist-header">
+                <div class="assist-badges">
+                  <span class="assist-badge" id="meeting-assist-badge">QUESTION DETECTED</span>
+                  <span class="assist-category" id="meeting-assist-category">technical</span>
+                </div>
+                <div class="assist-actions">
+                  <button class="icon-button assist-action-btn" id="meeting-assist-copy" type="button">Copy</button>
+                  <button class="icon-button assist-action-btn" id="meeting-assist-dismiss" type="button" aria-label="Dismiss suggestion">Dismiss</button>
+                </div>
+              </div>
+              <p class="assist-question" id="meeting-assist-question"></p>
+              <div class="assist-body" id="meeting-assist-body">
+                <ul class="assist-points" id="meeting-assist-points"></ul>
+                <p class="assist-stream" id="meeting-assist-stream" hidden></p>
+              </div>
+            </section>
+
+            <section class="meeting-transcript-section" id="meeting-transcript-section" aria-labelledby="meeting-transcript-title">
+              <div class="meeting-section-heading">
+                <h3 id="meeting-transcript-title">Live transcript</h3>
+              </div>
+              <ol class="meeting-transcript" id="meeting-transcript" aria-live="polite" aria-relevant="additions text">
+                <li class="meeting-empty">Transcript will appear here.</li>
+              </ol>
+            </section>
           </div>
-          <ol class="meeting-transcript" id="meeting-transcript" aria-live="polite" aria-relevant="additions text">
-            <li class="meeting-empty">Transcript will appear here.</li>
-          </ol>
-        </section>
+
+          <div class="meeting-col-right" id="meeting-col-right">
+            <section class="copilot-card meeting-rolling-card" id="meeting-rolling-summary-card" aria-labelledby="meeting-rolling-title">
+              <div class="copilot-card-header">
+                <h3 id="meeting-rolling-title">Rolling summary</h3>
+                <span class="copilot-meta" id="meeting-rolling-updated">Waiting</span>
+              </div>
+              <div class="rolling-summary-body" id="meeting-rolling-body">
+                <p class="copilot-empty" id="meeting-rolling-empty">Key points and decisions update automatically during the meeting.</p>
+                <div class="rolling-group" id="meeting-rolling-keypoints-group" hidden>
+                  <h4>Key Points</h4>
+                  <ul class="copilot-list" id="meeting-rolling-keypoints"></ul>
+                </div>
+                <div class="rolling-group" id="meeting-rolling-decisions-group" hidden>
+                  <h4>Decisions</h4>
+                  <ul class="copilot-list" id="meeting-rolling-decisions"></ul>
+                </div>
+              </div>
+            </section>
+
+            <section class="copilot-card meeting-glossary-card" id="meeting-glossary-card" aria-labelledby="meeting-glossary-title">
+              <div class="copilot-card-header">
+                <h3 id="meeting-glossary-title">Glossary</h3>
+                <span class="copilot-count" id="meeting-glossary-count">0</span>
+              </div>
+              <div class="glossary-body">
+                <p class="copilot-empty" id="meeting-glossary-empty">Technical terms and acronyms will appear here.</p>
+                <dl class="glossary-list" id="meeting-glossary-list" hidden></dl>
+              </div>
+            </section>
+          </div>
+        </div>
+
         <section class="meeting-summary" id="meeting-summary" aria-labelledby="meeting-summary-title" hidden>
           <div class="meeting-summary-header">
             <h3 id="meeting-summary-title">Meeting summary</h3>
@@ -96,7 +163,10 @@
         </section>
       </div>
 
-      <p class="meeting-disclosure" id="meeting-disclosure">OpenAI Realtime receives live audio for transcription. The finalized transcript is sent to your configured Pi summary provider.</p>
+      <footer class="meeting-footer">
+        <span class="meeting-pipeline" id="meeting-pipeline-status">OpenAI Realtime · Heuristic Router · Pi Summary</span>
+        <p class="meeting-disclosure" id="meeting-disclosure">OpenAI Realtime receives live audio for transcription. The finalized transcript is sent to your configured Pi summary provider.</p>
+      </footer>
     </section>
 
     <section class="timeline" id="timeline" aria-label="Session timeline" aria-live="polite">
@@ -140,6 +210,17 @@
         <label for="model-select">Model</label>
         <select id="model-select" name="model"></select>
         <p class="capability-note" id="model-note" hidden></p>
+        <label for="reasoning-select">Reasoning level</label>
+        <select id="reasoning-select" name="reasoningLevel">
+          <option value="default">Default (model)</option>
+          <option value="off">Off</option>
+          <option value="minimal">Minimal</option>
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+          <option value="xhigh">Extra high</option>
+          <option value="max">Max</option>
+        </select>
         <label for="skill-select">Skill</label>
         <select id="skill-select" name="skill">
           <option value="general">General</option>
@@ -153,6 +234,14 @@
         <input id="language-input" name="language" autocomplete="off">
         <label class="checkbox-row"><input id="presentation-mode" type="checkbox"> Presentation mode</label>
         <label class="checkbox-row"><input id="voice-confirmation" type="checkbox"> Confirm voice before sending</label>
+        <section class="settings-kb-section" aria-labelledby="settings-kb-title">
+          <div class="settings-kb-header">
+            <h3 id="settings-kb-title">Knowledge Base</h3>
+            <button class="secondary-button" id="settings-kb-manage" type="button">Manage…</button>
+          </div>
+          <p class="capability-note" id="settings-kb-summary" role="status">Off</p>
+          <label class="checkbox-row"><input id="settings-kb-general" type="checkbox" checked> Use in general prompts &amp; captures</label>
+        </section>
         <p class="capability-note" id="protection-status">Protection status unavailable.</p>
         <section class="shortcut-reference" aria-labelledby="shortcut-reference-title">
           <h3 id="shortcut-reference-title">Shortcuts</h3>
@@ -182,6 +271,53 @@
           <button class="primary-button" type="submit">Save</button>
         </div>
       </form>
+    </aside>
+
+    <aside class="kb-drawer" id="kb-drawer" aria-label="Knowledge Base" hidden>
+      <div class="drawer-header">
+        <h2>Knowledge Base</h2>
+        <button class="icon-button" id="kb-close" type="button" aria-label="Close Knowledge Base">Close</button>
+      </div>
+      <label class="checkbox-row"><input id="kb-enabled" type="checkbox" checked> Use Knowledge Base context</label>
+      <div class="kb-profile-bar">
+        <label class="sr-only" for="kb-profile-select">Active profile</label>
+        <select id="kb-profile-select"></select>
+        <button class="secondary-button" id="kb-new-profile" type="button">New</button>
+        <button class="secondary-button" id="kb-delete-profile" type="button" hidden>Delete</button>
+      </div>
+      <form id="kb-profile-form" class="kb-form">
+        <label for="kb-profile-name">Profile name</label>
+        <input id="kb-profile-name" autocomplete="off" placeholder="e.g. Work — Backend Lead">
+        <label for="kb-profile-role">Role</label>
+        <input id="kb-profile-role" autocomplete="off" placeholder="e.g. Staff Backend Engineer">
+        <label for="kb-profile-context">Context &amp; current focus</label>
+        <textarea id="kb-profile-context" rows="3" placeholder="What you are working on, goals, metrics, constraints…"></textarea>
+        <label for="kb-profile-style">Preferred answer style</label>
+        <input id="kb-profile-style" autocomplete="off" placeholder="e.g. Concise bullet points in English">
+        <div class="kb-form-actions">
+          <button class="primary-button" id="kb-save-profile" type="submit">Save profile</button>
+        </div>
+      </form>
+
+      <section class="kb-docs-section" id="kb-docs-section" hidden>
+        <div class="kb-docs-header">
+          <h3>Reference docs &amp; notes</h3>
+          <button class="secondary-button" id="kb-import-file" type="button">Import file</button>
+        </div>
+        <ul class="kb-doc-list" id="kb-doc-list"></ul>
+        <form id="kb-note-form" class="kb-form">
+          <label for="kb-note-title">Quick note title</label>
+          <input id="kb-note-title" autocomplete="off" placeholder="e.g. Sprint 24 priorities">
+          <label for="kb-note-content">Note content</label>
+          <textarea id="kb-note-content" rows="2" placeholder="Paste key facts, metrics, or talking points…"></textarea>
+          <div class="kb-form-actions">
+            <button class="secondary-button" id="kb-add-note" type="submit">Add note</button>
+          </div>
+        </form>
+      </section>
+
+      <p class="capability-note" id="kb-status" role="status" aria-live="polite"></p>
+      <p class="meeting-error" id="kb-error" role="alert" hidden></p>
     </aside>
   </main>
   <script src="shell.js"></script>

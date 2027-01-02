@@ -72,6 +72,9 @@ function transcriptionFailureMessage(provider) {
   if (provider === 'gemini') {
     return 'Gemini Live transcription connection failed. Check network and Gemini API access.';
   }
+  if (provider === 'openai-whisper') {
+    return 'OpenAI Whisper transcription request failed. Check network and OpenAI API access.';
+  }
   return 'Live transcription connection failed. Check network and OpenAI access.';
 }
 
@@ -79,12 +82,14 @@ class MeetingService {
   constructor(options = {}) {
     this.transcriptionProviders = {
       openai: options.transcriptionProviders?.openai || options.transcriptionService,
+      'openai-whisper': options.transcriptionProviders?.['openai-whisper'],
       gemini: options.transcriptionProviders?.gemini,
       sherpa: options.transcriptionProviders?.sherpa
     };
     this.meetingStore = options.meetingStore;
     this.gateway = options.gateway;
     this.settingsStore = options.settingsStore;
+    this.copilotService = options.copilotService || null;
     this.dialog = options.dialog;
     this.app = options.app;
     this.ownerWindow = options.ownerWindow || (() => null);
@@ -92,6 +97,7 @@ class MeetingService {
     this.listeners = new Set();
     const hasTranscriptionProvider = Boolean(
       this.transcriptionProviders.openai
+      || this.transcriptionProviders['openai-whisper']
       || this.transcriptionProviders.gemini
       || this.transcriptionProviders.sherpa
     );
@@ -107,6 +113,8 @@ class MeetingService {
       provider = 'sherpa';
     } else if (settings.meetingTranscriptionProvider === 'gemini') {
       provider = 'gemini';
+    } else if (settings.meetingTranscriptionProvider === 'openai-whisper') {
+      provider = 'openai-whisper';
     } else if (settings.provider === 'gemini' && this.transcriptionProviders.gemini) {
       provider = 'gemini';
     } else {
@@ -178,7 +186,9 @@ class MeetingService {
           ? 'Download the local English transcription model before starting a meeting.'
           : active.transcriptionProvider === 'gemini'
             ? 'Configure a Gemini API key in Pi authentication settings to enable Gemini Live transcription.'
-            : 'Configure an OpenAI API key in Pi authentication settings to enable live transcription.';
+            : active.transcriptionProvider === 'openai-whisper'
+              ? 'Configure an OpenAI API key in Pi authentication settings to enable OpenAI Whisper transcription.'
+              : 'Configure an OpenAI API key in Pi authentication settings to enable live transcription.';
         throw meetingError('TRANSCRIPTION_NOT_CONFIGURED', message);
       }
       if (this.active !== active || active.cancelled) throw meetingError('MEETING_CANCELLED', 'Meeting capture was cancelled.');
@@ -218,6 +228,7 @@ class MeetingService {
       active.transcription = transcription;
       active.startedAt = Date.now();
       active.state = 'recording';
+      this.copilotService?.startSession?.(active.meetingId);
       this.emit({ meetingId: active.meetingId, type: 'recording', startedAt: active.startedAt });
       return { startedAt: active.startedAt };
     } catch (error) {
@@ -256,6 +267,15 @@ class MeetingService {
       active.latestTranscriptMs = Math.max(active.latestTranscriptMs, timestampMs);
     }
     this.emit(transcriptEvent);
+    if (transcriptEvent.final && transcriptEvent.text.trim()) {
+      this.copilotService?.onTranscriptSegment?.(
+        active.meetingId,
+        transcriptEvent,
+        (copilotEvent) => {
+          if (this.active === active && !active.cancelled) this.emit(copilotEvent);
+        }
+      );
+    }
   }
 
   failActive(active, error, close = true) {
@@ -297,6 +317,7 @@ class MeetingService {
       contextPolicy: 'none',
       provider: settings.provider,
       model: settings.model,
+      reasoningLevel: settings.reasoningLevel,
       skill: 'general',
       language: 'auto',
       systemPrompt: 'You faithfully summarize meeting transcripts. Distinguish decisions from proposed actions. Never invent owners, deadlines, or decisions.'
@@ -313,17 +334,28 @@ class MeetingService {
     return parseSummary(output);
   }
 
-  createMeetingRecord(active) {
-    return {
+  createMeetingRecord(active, copilotSnapshot = null) {
+    const translations = copilotSnapshot?.translations;
+    const record = {
       meetingId: active.meetingId,
       source: active.source,
       startedAt: active.startedAt,
       endedAt: Date.now(),
       transcriptionProvider: active.transcriptionProvider,
       durationMs: Math.floor(active.audioSamples * 1000 / SAMPLE_RATE),
-      transcript: active.transcript.map((segment) => ({ ...segment })),
+      transcript: active.transcript.map((segment) => {
+        const translationEn = translations?.get?.(segment.segmentId);
+        return translationEn ? { ...segment, translationEn } : { ...segment };
+      }),
       summary: null
     };
+    if (copilotSnapshot?.glossary?.length) {
+      record.glossary = copilotSnapshot.glossary.map((entry) => ({ ...entry }));
+    }
+    if (copilotSnapshot?.rollingSummary) {
+      record.rollingSummary = copilotSnapshot.rollingSummary;
+    }
+    return record;
   }
 
   async persistFailedMeeting(active, meeting, error, fallback) {
@@ -350,10 +382,11 @@ class MeetingService {
       active.transcription = null;
     } catch (error) {
       active.transcription = null;
+      const copilotSnapshot = this.copilotService?.stopSession?.(active.meetingId) || null;
       if (active.cancelled || this.active !== active) throw toMeetingError(error, transcriptionFailureMessage(active.transcriptionProvider));
       const persisted = await this.persistFailedMeeting(
         active,
-        this.createMeetingRecord(active),
+        this.createMeetingRecord(active, copilotSnapshot),
         error,
         transcriptionFailureMessage(active.transcriptionProvider)
       );
@@ -361,7 +394,8 @@ class MeetingService {
         ? toMeetingError(error, transcriptionFailureMessage(active.transcriptionProvider))
         : persisted.error;
     }
-    const meeting = this.createMeetingRecord(active);
+    const copilotSnapshot = this.copilotService?.stopSession?.(active.meetingId) || null;
+    const meeting = this.createMeetingRecord(active, copilotSnapshot);
     active.state = 'summarizing';
     this.emit({ meetingId: active.meetingId, type: 'summarizing' });
     try {
@@ -396,6 +430,7 @@ class MeetingService {
       throw meetingError('MEETING_STATE', 'A meeting cannot be cancelled after finalization starts.');
     }
     active.cancelled = true;
+    this.copilotService?.cancelSession?.(active.meetingId);
     active.transcription?.close();
     this.active = null;
     return { cancelled: true };
@@ -425,9 +460,11 @@ class MeetingService {
     const active = this.active;
     if (active) {
       active.cancelled = true;
+      this.copilotService?.cancelSession?.(active.meetingId);
       active.transcription?.close();
       this.active = null;
     }
+    this.copilotService?.cleanup?.();
     this.listeners.clear();
   }
 }

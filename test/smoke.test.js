@@ -243,14 +243,17 @@ describe('Scaffold Smoke Tests', () => {
     const store = new SettingsStore(options);
     try {
       assert.equal(store.getPublicSettings().meetingTranscriptionProvider, 'openai');
+      assert.equal(store.getPublicSettings().reasoningLevel, 'default');
       const saved = store.saveSettings({
         provider: 'openai',
         meetingTranscriptionProvider: 'sherpa',
         model: 'gpt-test',
+        reasoningLevel: 'xhigh',
         presentationMode: true
       });
       assert.equal(saved.provider, 'openai');
       assert.equal(saved.meetingTranscriptionProvider, 'sherpa');
+      assert.equal(saved.reasoningLevel, 'xhigh');
       assert.equal(saved.auth.maskedSuffix, '...1234');
       assert.equal(saved.presentationMode, true);
       assert.doesNotMatch(JSON.stringify(saved), /synthetic-test-key-1234/);
@@ -259,12 +262,18 @@ describe('Scaffold Smoke Tests', () => {
         () => store.saveSettings({ meetingTranscriptionProvider: 'local' }),
         /Invalid meeting transcription provider/
       );
+      assert.throws(
+        () => store.saveSettings({ reasoningLevel: 'ultra' }),
+        /Invalid reasoning level/
+      );
 
       const persisted = JSON.parse(fs.readFileSync(path.join(directory, 'settings.json'), 'utf8'));
       assert.equal(Object.prototype.hasOwnProperty.call(persisted, 'auth'), false);
       assert.equal(persisted.provider, 'openai');
       assert.equal(persisted.meetingTranscriptionProvider, 'sherpa');
+      assert.equal(persisted.reasoningLevel, 'xhigh');
       assert.equal(new SettingsStore(options).getPublicSettings().meetingTranscriptionProvider, 'sherpa');
+      assert.equal(new SettingsStore(options).getPublicSettings().reasoningLevel, 'xhigh');
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
@@ -669,7 +678,7 @@ describe('Scaffold Smoke Tests', () => {
       'open-composer', 'capture-display', 'capture-area', 'composer-area',
       'settings-drawer', 'settings-toggle', 'settings-close', 'settings-cancel', 'settings-exit', 'clear-session',
       'clickthrough-toggle', 'pin-toggle', 'settings-form', 'provider-select',
-      'model-select', 'model-note', 'skill-select', 'language-input', 'skill-label', 'language-label',
+      'model-select', 'model-note', 'reasoning-select', 'skill-select', 'language-input', 'skill-label', 'language-label',
       'presentation-mode', 'voice-confirmation', 'auth-status', 'protection-status',
       'api-key-controls', 'provider-api-key-label', 'provider-api-key', 'save-api-key', 'clear-api-key', 'api-key-note',
       'meeting-toggle', 'meeting-panel', 'meeting-status', 'meeting-hide', 'meeting-source',
@@ -695,6 +704,7 @@ describe('Scaffold Smoke Tests', () => {
       provider: 'openai-codex',
       meetingTranscriptionProvider: 'openai',
       model: 'default',
+      reasoningLevel: 'default',
       skill: 'general',
       language: 'auto',
       presentationMode: false,
@@ -844,11 +854,13 @@ describe('Scaffold Smoke Tests', () => {
     assert.equal(elements.get('model-note').hidden, false);
     assert.match(elements.get('model-note').textContent, /Model gpt-5\.4 is not available for deepseek/);
 
+    elements.get('reasoning-select').value = 'high';
     elements.get('settings-form').listeners.get('submit')({ preventDefault() {} });
     await new Promise(setImmediate);
     assert.deepEqual(savedPatches.map((patch) => ({ ...patch })), [{
       provider: 'deepseek',
       model: 'default',
+      reasoningLevel: 'high',
       skill: 'general',
       language: 'auto',
       presentationMode: false,
@@ -872,6 +884,7 @@ describe('Scaffold Smoke Tests', () => {
     const meetingProviderSelect = elements.get('meeting-transcription-provider');
     assert.deepEqual(meetingProviderSelect.children.map((option) => [option.value, option.textContent]), [
       ['openai', 'OpenAI Realtime'],
+      ['openai-whisper', 'OpenAI Whisper (whisper-1)'],
       ['sherpa', 'Sherpa · Local EN']
     ]);
     elements.get('settings-form').listeners.get('submit')({ preventDefault() {} });
@@ -1238,6 +1251,7 @@ describe('Scaffold Smoke Tests', () => {
   });
   test('Pi gateway uses the selected model and rejects one the provider does not expose', async () => {
     const created = [];
+    const createdOptions = [];
     const sdk = {
       SessionManager: { inMemory: () => ({}) },
       SettingsManager: { inMemory: () => ({}) },
@@ -1246,6 +1260,7 @@ describe('Scaffold Smoke Tests', () => {
       },
       createAgentSession: async (options) => {
         created.push(options.model?.id);
+        createdOptions.push(options);
         return { session: { subscribe: () => () => {}, prompt: async () => {}, dispose() {} } };
       }
     };
@@ -1288,10 +1303,25 @@ describe('Scaffold Smoke Tests', () => {
       text: 'hello',
       provider: 'openai-codex',
       model: 'gpt-5.5',
+      reasoningLevel: 'high',
       systemPrompt: 'system'
     });
     assert.equal(completed[completed.length - 1].type, 'completed');
     assert.deepEqual(created, ['gpt-5.5']);
+    assert.equal(createdOptions[0].thinkingLevel, 'high');
+
+    const defaultReasoning = await gateway.executeRequest({
+      requestId: 'req_model_default_reasoning',
+      sessionId: 'session_model',
+      source: 'text',
+      text: 'hello',
+      provider: 'openai-codex',
+      model: 'gpt-5.5',
+      reasoningLevel: 'default',
+      systemPrompt: 'system'
+    });
+    assert.equal(defaultReasoning[defaultReasoning.length - 1].type, 'completed');
+    assert.equal('thinkingLevel' in createdOptions[1], false);
   });
 
   test('Pi gateway refreshes the provider catalog and filters non-chat entries', async () => {
@@ -1587,6 +1617,80 @@ describe('Scaffold Smoke Tests', () => {
       assert.equal(discovered.contextWindow, 2097152);
     } finally {
       if (previousGeminiKey !== undefined) process.env.GEMINI_API_KEY = previousGeminiKey;
+      server.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('PiGateway discovers live OpenAI API chat models via Bearer auth and filters non-chat entries', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'clueless-openai-live-'));
+    const agentDir = path.join(root, 'agent');
+    const previousOpenAiKey = process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    const seenRequests = [];
+    const server = http.createServer((request, response) => {
+      seenRequests.push({
+        url: request.url,
+        authorization: request.headers.authorization
+      });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        object: 'list',
+        data: [
+          { id: 'gpt-4.1', object: 'model', created: 1744000000, owned_by: 'system' },
+          { id: 'gpt-5.4', object: 'model', created: 1770000000, owned_by: 'system' },
+          { id: 'gpt-5.7-preview', object: 'model', created: 1780000000, owned_by: 'system' },
+          { id: 'o4-mini', object: 'model', created: 1745000000, owned_by: 'system' },
+          { id: 'gpt-4o-realtime-preview', object: 'model', created: 1740000000, owned_by: 'system' },
+          { id: 'gpt-4o-transcribe', object: 'model', created: 1742000000, owned_by: 'system' },
+          { id: 'gpt-4o-mini-tts', object: 'model', created: 1742000000, owned_by: 'system' },
+          { id: 'gpt-image-1', object: 'model', created: 1743000000, owned_by: 'system' },
+          { id: 'gpt-3.5-turbo-instruct', object: 'model', created: 1692901427, owned_by: 'system' },
+          { id: 'gpt-4o-search-preview', object: 'model', created: 1741000000, owned_by: 'system' },
+          { id: 'o3-deep-research', object: 'model', created: 1746000000, owned_by: 'system' },
+          { id: 'whisper-1', object: 'model', created: 1677532384, owned_by: 'openai-internal' },
+          { id: 'tts-1-hd', object: 'model', created: 1699046015, owned_by: 'system' },
+          { id: 'dall-e-3', object: 'model', created: 1698785189, owned_by: 'system' },
+          { id: 'text-embedding-3-large', object: 'model', created: 1705953180, owned_by: 'system' },
+          { id: 'omni-moderation-latest', object: 'model', created: 1731689265, owned_by: 'system' },
+          { id: 'babbage-002', object: 'model', created: 1692634615, owned_by: 'system' },
+          { id: 'sora-2', object: 'model', created: 1760000000, owned_by: 'system' }
+        ]
+      }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+      const gateway = new PiGateway({
+        agentDir,
+        catalogDir: path.join(root, 'cache'),
+        catalogBaseUrl: `http://127.0.0.1:${server.address().port}`,
+        openaiApiBaseUrl: baseUrl,
+        env: { OPENAI_API_KEY: 'sk-test-openai-live-1234' },
+        modelRefreshTimeoutMs: 5000
+      });
+      const catalog = await gateway.listModels('openai');
+      assert.equal(catalog.available, true);
+      assert.deepEqual(catalog.models.map((model) => model.id), ['gpt-5.7-preview', 'gpt-5.4', 'o4-mini', 'gpt-4.1']);
+      assert.equal(catalog.resolvedDefaultModel, 'gpt-5.4');
+
+      const openAiApiCalls = seenRequests.filter((entry) => entry.url === '/v1/models');
+      assert.equal(openAiApiCalls.length, 1);
+      assert.equal(openAiApiCalls[0].authorization, 'Bearer sk-test-openai-live-1234');
+      assert.doesNotMatch(openAiApiCalls[0].url, /sk-test-openai-live-1234/);
+
+      const runtime = await gateway.getRuntime(await gateway.loadSdk());
+      const discovered = gateway.resolveModel(runtime, 'openai', 'gpt-5.7-preview');
+      assert.equal(discovered.id, 'gpt-5.7-preview');
+      assert.equal(discovered.api, 'openai-responses');
+      assert.equal(discovered.reasoning, true);
+      assert.equal(discovered.baseUrl, baseUrl);
+
+      const bundled = gateway.resolveModel(runtime, 'openai', 'gpt-5.4');
+      assert.equal(bundled.name, 'GPT-5.4');
+      assert.equal(bundled.contextWindow, 272000);
+    } finally {
+      if (previousOpenAiKey !== undefined) process.env.OPENAI_API_KEY = previousOpenAiKey;
       server.close();
       fs.rmSync(root, { recursive: true, force: true });
     }

@@ -10,18 +10,26 @@ const PI_PROVIDER_IDS = Object.freeze({
   deepseek: 'deepseek',
   gemini: 'google'
 });
-const MEETING_TRANSCRIPTION_PROVIDERS = Object.freeze(['openai', 'gemini', 'sherpa']);
+const MEETING_TRANSCRIPTION_PROVIDERS = Object.freeze(['openai', 'openai-whisper', 'gemini', 'sherpa']);
+const MEETING_DECISION_MODES = Object.freeze(['decision', 'llm']);
+const REASONING_LEVELS = Object.freeze(['default', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const DEFAULT_SETTINGS = Object.freeze({
   provider: 'openai-codex',
   meetingTranscriptionProvider: 'openai',
+  meetingDecisionMode: 'decision',
   model: 'default',
+  reasoningLevel: 'default',
   skill: 'general',
   language: 'auto',
   alwaysOnTop: true,
   contentProtection: true,
   displayFollow: true,
   presentationMode: false,
-  voiceConfirmation: true
+  voiceConfirmation: true,
+  meetingLiveTranslation: false,
+  meetingLiveAssist: true,
+  meetingRollingNotes: true,
+  knowledgeBaseGeneral: true
 });
 const ENV_KEYS = Object.freeze({
   openai: ['OPENAI_API_KEY'],
@@ -61,12 +69,28 @@ function validatePatch(patch) {
   if (patch.meetingTranscriptionProvider !== undefined && !MEETING_TRANSCRIPTION_PROVIDERS.includes(patch.meetingTranscriptionProvider)) {
     throw new Error(`Invalid meeting transcription provider: ${patch.meetingTranscriptionProvider}`);
   }
+  if (patch.meetingDecisionMode !== undefined && !MEETING_DECISION_MODES.includes(patch.meetingDecisionMode)) {
+    throw new Error(`Invalid meeting decision mode: ${patch.meetingDecisionMode}`);
+  }
+  if (patch.reasoningLevel !== undefined && !REASONING_LEVELS.includes(patch.reasoningLevel)) {
+    throw new Error(`Invalid reasoning level: ${patch.reasoningLevel}`);
+  }
   for (const key of ['model', 'skill', 'language']) {
     if (patch[key] !== undefined && (typeof patch[key] !== 'string' || patch[key].trim() === '')) {
       throw new Error(`Setting ${key} must be a non-empty string`);
     }
   }
-  for (const key of ['alwaysOnTop', 'contentProtection', 'displayFollow', 'presentationMode', 'voiceConfirmation']) {
+  for (const key of [
+    'alwaysOnTop',
+    'contentProtection',
+    'displayFollow',
+    'presentationMode',
+    'voiceConfirmation',
+    'meetingLiveTranslation',
+    'meetingLiveAssist',
+    'meetingRollingNotes',
+    'knowledgeBaseGeneral'
+  ]) {
     if (patch[key] !== undefined && typeof patch[key] !== 'boolean') {
       throw new Error(`Setting ${key} must be boolean`);
     }
@@ -186,9 +210,11 @@ module.exports = {
   API_KEY_PROVIDERS,
   DEFAULT_SETTINGS,
   ENV_KEYS,
+  MEETING_DECISION_MODES,
   MEETING_TRANSCRIPTION_PROVIDERS,
   PI_PROVIDER_IDS,
   PROVIDERS,
+  REASONING_LEVELS,
   SettingsStore,
   getAuthStatus,
   resolveUserDataPath,

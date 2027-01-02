@@ -28,7 +28,9 @@ function formatMeetingMarkdown(meeting) {
     ? 'Sherpa local (English only)'
     : meeting.transcriptionProvider === 'gemini'
       ? 'Gemini Live'
-      : 'OpenAI Realtime';
+      : meeting.transcriptionProvider === 'openai-whisper'
+        ? 'OpenAI Whisper (whisper-1)'
+        : 'OpenAI Realtime';
   const lines = [
     '# Meeting',
     '',
@@ -61,9 +63,18 @@ function formatMeetingMarkdown(meeting) {
       `- Retryable: ${meeting.summaryError.retryable}`
     );
   }
+  if (Array.isArray(meeting.glossary) && meeting.glossary.length > 0) {
+    lines.push('', '## Glossary', '');
+    for (const entry of meeting.glossary) {
+      lines.push(`- **${entry.term}**: ${entry.definition}`);
+    }
+  }
   lines.push('', '## Transcript', '');
   for (const segment of meeting.transcript) {
     lines.push(`${formatTimestamp(segment.timestampMs, false)} ${segment.text}`);
+    if (segment.translationEn) {
+      lines.push(`  [EN] ${segment.translationEn}`);
+    }
   }
   if (meeting.transcript.length === 0) lines.push('- No transcript segments.');
   lines.push('');

@@ -2,8 +2,14 @@
 
 const WebSocket = require('ws');
 const { randomUUID } = require('node:crypto');
+const { logger } = require('../shared/logger');
 
-const TRANSCRIPTION_URL = 'wss://api.openai.com/v1/realtime?model=gpt-live-transcribe';
+const TRANSCRIPTION_URL = 'wss://api.openai.com/v1/realtime?intent=transcription';
+const TRANSCRIPTION_MODELS = Object.freeze([
+  Object.freeze({ model: 'gpt-live-transcribe', delay: 'low' }),
+  Object.freeze({ model: 'gpt-4o-transcribe' }),
+  Object.freeze({ model: 'gpt-4o-mini-transcribe' })
+]);
 const SAMPLE_RATE = 24000;
 const MAX_AUDIO_CHUNK_BYTES = 64 * 1024;
 const MAX_BUFFERED_AUDIO_BYTES = 1024 * 1024;
@@ -29,12 +35,16 @@ function safeTranscriptionError(code = 'TRANSCRIPTION_FAILED') {
 }
 
 class RealtimeTranscriptionSession {
-  constructor({ socket, onTranscript, onFailure, connectTimeoutMs = 15000, finalTimeoutMs = FINAL_TRANSCRIPT_TIMEOUT_MS }) {
+  constructor({ socket, onTranscript, onFailure, connectTimeoutMs = 15000, finalTimeoutMs = FINAL_TRANSCRIPT_TIMEOUT_MS, transcriptionModels = TRANSCRIPTION_MODELS }) {
     this.socket = socket;
     this.onTranscript = onTranscript;
     this.onFailure = onFailure;
     this.connectTimeoutMs = connectTimeoutMs;
     this.finalTimeoutMs = finalTimeoutMs;
+    this.transcriptionModels = Array.isArray(transcriptionModels) && transcriptionModels.length > 0
+      ? transcriptionModels
+      : TRANSCRIPTION_MODELS;
+    this.modelIndex = 0;
     this.ready = false;
     this.closing = false;
     this.failed = false;
@@ -50,9 +60,27 @@ class RealtimeTranscriptionSession {
     this.finishConnect = null;
   }
 
+  sendSessionUpdate() {
+    const transcription = this.transcriptionModels[this.modelIndex] || TRANSCRIPTION_MODELS[0];
+    this.socket.send(JSON.stringify({
+      type: 'session.update',
+      session: {
+        type: 'transcription',
+        audio: {
+          input: {
+            format: { type: 'audio/pcm', rate: SAMPLE_RATE },
+            transcription: { ...transcription },
+            turn_detection: null
+          }
+        }
+      }
+    }));
+  }
+
   connect() {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.failBeforeReady('TRANSCRIPTION_FAILED'), this.connectTimeoutMs);
+      timer.unref?.();
       this.finishConnect = (error) => {
         clearTimeout(timer);
         this.finishConnect = null;
@@ -62,30 +90,26 @@ class RealtimeTranscriptionSession {
       this.socket.on('open', () => {
         if (this.closing) return;
         try {
-          this.socket.send(JSON.stringify({
-            type: 'session.update',
-            session: {
-              type: 'transcription',
-              audio: {
-                input: {
-                  format: { type: 'audio/pcm', rate: SAMPLE_RATE },
-                  transcription: { model: 'gpt-live-transcribe', delay: 'low' },
-                  turn_detection: null
-                }
-              }
-            }
-          }));
+          this.sendSessionUpdate();
         } catch {
           this.failBeforeReady('TRANSCRIPTION_FAILED');
         }
+      });
+      this.socket.on('unexpected-response', (_req, res) => {
+        const status = Number(res?.statusCode) || 0;
+        logger.warn('openai_realtime_unexpected_response', { status });
+        const code = status === 401 || status === 403 ? 'TRANSCRIPTION_AUTH' : 'TRANSCRIPTION_FAILED';
+        if (!this.ready) this.failBeforeReady(code);
+        else this.fail(code);
       });
       this.socket.on('message', (data) => this.handleMessage(data));
       this.socket.on('error', () => {
         if (!this.ready) this.failBeforeReady('TRANSCRIPTION_FAILED');
         else this.fail('TRANSCRIPTION_FAILED');
       });
-      this.socket.on('close', () => {
+      this.socket.on('close', (code) => {
         if (!this.closing && !this.failed) {
+          logger.warn('openai_realtime_closed', { code: Number(code) || 0, ready: this.ready });
           if (!this.ready) this.failBeforeReady('TRANSCRIPTION_FAILED');
           else this.fail('TRANSCRIPTION_FAILED');
         }
@@ -133,7 +157,24 @@ class RealtimeTranscriptionSession {
       return;
     }
     if (event.type === 'error') {
-      const authFailure = event.error?.code === 'invalid_api_key' || event.error?.code === 'authentication_error';
+      const errorCode = typeof event.error?.code === 'string' ? event.error.code : '';
+      const errorType = typeof event.error?.type === 'string' ? event.error.type : '';
+      const authFailure = errorCode === 'invalid_api_key' || errorCode === 'authentication_error' || errorType === 'authentication_error';
+      logger.warn('openai_realtime_server_error', {
+        code: errorCode || 'unknown',
+        type: errorType || 'unknown',
+        model: this.transcriptionModels[this.modelIndex]?.model || 'unknown',
+        ready: this.ready
+      });
+      if (!this.ready && !authFailure && this.modelIndex + 1 < this.transcriptionModels.length && this.socket.readyState === 1) {
+        this.modelIndex += 1;
+        try {
+          this.sendSessionUpdate();
+          return;
+        } catch {
+          // Fall through to failBeforeReady below.
+        }
+      }
       if (!this.ready) this.failBeforeReady(authFailure ? 'TRANSCRIPTION_AUTH' : 'TRANSCRIPTION_FAILED');
       else this.fail(authFailure ? 'TRANSCRIPTION_AUTH' : 'TRANSCRIPTION_FAILED');
       return;
@@ -383,6 +424,7 @@ module.exports = {
   FINAL_TRANSCRIPT_TIMEOUT_MS,
   MAX_AUDIO_CHUNK_BYTES,
   SAMPLE_RATE,
+  TRANSCRIPTION_MODELS,
   TRANSCRIPTION_URL,
   TranscriptionService,
   RealtimeTranscriptionSession,

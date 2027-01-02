@@ -6,6 +6,7 @@ This repository contains the Windows-only Clueless desktop overlay, a discreet k
 
 - [Product Requirements Document](../PRD.md): Product requirements, user flows, contracts, and delivery plan.
 - [Agent Instructions](../AGENTS.md): Operational boundaries and engineering rules for coding agents.
+- [Meeting Copilot & Knowledge Base Roadmap](meeting-copilot-roadmap.md): Session-spanning plan for Live Translation, Gemini Decisions API routing, Live Assist, Rolling Summary/Glossary, local Knowledge Base, and 2-column Meeting UI.
 
 ## Observed State & Architecture
 

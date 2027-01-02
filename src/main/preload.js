@@ -25,7 +25,15 @@ const IPC_CHANNELS = Object.freeze({
   exportMeeting: 'clueless:meeting-export',
   downloadSherpaModel: 'clueless:meeting-download-sherpa-model',
   meetingEvent: 'clueless:meeting-event',
-  meetingCaptureDiagnostic: 'clueless:meeting-capture-diagnostic'
+  meetingCaptureDiagnostic: 'clueless:meeting-capture-diagnostic',
+  kbGet: 'clueless:kb-get',
+  kbSetEnabled: 'clueless:kb-set-enabled',
+  kbSetActive: 'clueless:kb-set-active',
+  kbSaveProfile: 'clueless:kb-save-profile',
+  kbDeleteProfile: 'clueless:kb-delete-profile',
+  kbAddNote: 'clueless:kb-add-note',
+  kbImportFile: 'clueless:kb-import-file',
+  kbDeleteDoc: 'clueless:kb-delete-doc'
 });
 
 function createBridge(ipcRenderer) {
@@ -60,6 +68,14 @@ function createBridge(ipcRenderer) {
     downloadSherpaModel: () => invoke(IPC_CHANNELS.downloadSherpaModel),
     exportMeeting: ({ meetingId }) => invoke(IPC_CHANNELS.exportMeeting, { meetingId }),
     reportMeetingCaptureDiagnostic: (diagnostic) => invoke(IPC_CHANNELS.meetingCaptureDiagnostic, diagnostic),
+    getKnowledgeBase: () => invoke(IPC_CHANNELS.kbGet),
+    setKnowledgeEnabled: ({ enabled }) => invoke(IPC_CHANNELS.kbSetEnabled, { enabled }),
+    setActiveKnowledgeProfile: ({ profileId }) => invoke(IPC_CHANNELS.kbSetActive, { profileId }),
+    saveKnowledgeProfile: (profile) => invoke(IPC_CHANNELS.kbSaveProfile, profile),
+    deleteKnowledgeProfile: ({ profileId }) => invoke(IPC_CHANNELS.kbDeleteProfile, { profileId }),
+    addKnowledgeNote: ({ profileId, title, content }) => invoke(IPC_CHANNELS.kbAddNote, { profileId, title, content }),
+    importKnowledgeFile: ({ profileId }) => invoke(IPC_CHANNELS.kbImportFile, { profileId }),
+    deleteKnowledgeDoc: ({ profileId, docId }) => invoke(IPC_CHANNELS.kbDeleteDoc, { profileId, docId }),
     quit: () => invoke(IPC_CHANNELS.quit),
     onEvent: (callback) => subscribe(IPC_CHANNELS.event, callback),
     onStateChange: (callback) => subscribe(IPC_CHANNELS.state, callback),
