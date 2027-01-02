@@ -223,6 +223,42 @@ class CaptureService {
       });
     });
   }
+
+  selectPinnedRegion(options = {}) {
+    return this.withCapture(async () => {
+      const display = options.display || this.getActiveDisplay();
+      const selection = options.selection || await this.selectArea(display);
+      if (!selection) {
+        const error = new Error('Area capture cancelled');
+        error.code = 'CAPTURE_CANCELLED';
+        error.retryable = false;
+        throw error;
+      }
+      logicalSelectionToPixels(selection, display);
+      return { display, selection: { ...selection } };
+    });
+  }
+
+  async captureWatchFrame({ display, selection } = {}) {
+    const targetDisplay = display || this.getActiveDisplay();
+    const source = await this.getSource(targetDisplay);
+    let frame = source.thumbnail;
+    let logicalBounds = { ...targetDisplay.bounds };
+    if (selection) {
+      const imageSize = source.thumbnail?.getSize?.();
+      if (!imageSize || typeof source.thumbnail.crop !== 'function') {
+        throw captureError('Desktop source did not provide image dimensions');
+      }
+      const pixelRect = logicalSelectionToPixels(selection, targetDisplay, imageSize);
+      frame = source.thumbnail.crop(pixelRect);
+      logicalBounds = { ...selection };
+    }
+    return {
+      nativeImage: frame,
+      display: targetDisplay,
+      logicalBounds
+    };
+  }
   async selectArea(display) {
     if (this.selectionWindowFactory) return this.selectionWindowFactory(display);
     if (!this.BrowserWindow || !this.selectionHtmlPath) throw captureError('Area selection surface is unavailable');

@@ -33,7 +33,15 @@ const IPC_CHANNELS = Object.freeze({
   kbDeleteProfile: 'clueless:kb-delete-profile',
   kbAddNote: 'clueless:kb-add-note',
   kbImportFile: 'clueless:kb-import-file',
-  kbDeleteDoc: 'clueless:kb-delete-doc'
+  kbDeleteDoc: 'clueless:kb-delete-doc',
+  watchStatus: 'clueless:watch-status',
+  watchStart: 'clueless:watch-start',
+  watchPause: 'clueless:watch-pause',
+  watchResume: 'clueless:watch-resume',
+  watchTogglePause: 'clueless:watch-toggle-pause',
+  watchStop: 'clueless:watch-stop',
+  watchUpdateOptions: 'clueless:watch-update-options',
+  watchEvent: 'clueless:watch-event'
 });
 
 function createBridge(ipcRenderer) {
@@ -76,11 +84,19 @@ function createBridge(ipcRenderer) {
     addKnowledgeNote: ({ profileId, title, content }) => invoke(IPC_CHANNELS.kbAddNote, { profileId, title, content }),
     importKnowledgeFile: ({ profileId }) => invoke(IPC_CHANNELS.kbImportFile, { profileId }),
     deleteKnowledgeDoc: ({ profileId, docId }) => invoke(IPC_CHANNELS.kbDeleteDoc, { profileId, docId }),
+    getWatchStatus: () => invoke(IPC_CHANNELS.watchStatus),
+    startWatch: (options = {}) => invoke(IPC_CHANNELS.watchStart, options),
+    pauseWatch: () => invoke(IPC_CHANNELS.watchPause),
+    resumeWatch: () => invoke(IPC_CHANNELS.watchResume),
+    toggleWatchPause: () => invoke(IPC_CHANNELS.watchTogglePause),
+    stopWatch: () => invoke(IPC_CHANNELS.watchStop),
+    updateWatchOptions: (options = {}) => invoke(IPC_CHANNELS.watchUpdateOptions, options),
     quit: () => invoke(IPC_CHANNELS.quit),
     onEvent: (callback) => subscribe(IPC_CHANNELS.event, callback),
     onStateChange: (callback) => subscribe(IPC_CHANNELS.state, callback),
     onShortcut: (callback) => subscribe(IPC_CHANNELS.shortcut, callback),
-    onMeetingEvent: (callback) => subscribe(IPC_CHANNELS.meetingEvent, callback)
+    onMeetingEvent: (callback) => subscribe(IPC_CHANNELS.meetingEvent, callback),
+    onWatchEvent: (callback) => subscribe(IPC_CHANNELS.watchEvent, callback)
   });
 }
 

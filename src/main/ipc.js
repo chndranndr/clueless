@@ -40,7 +40,15 @@ const IPC_CHANNELS = Object.freeze({
   kbDeleteProfile: 'clueless:kb-delete-profile',
   kbAddNote: 'clueless:kb-add-note',
   kbImportFile: 'clueless:kb-import-file',
-  kbDeleteDoc: 'clueless:kb-delete-doc'
+  kbDeleteDoc: 'clueless:kb-delete-doc',
+  watchStatus: 'clueless:watch-status',
+  watchStart: 'clueless:watch-start',
+  watchPause: 'clueless:watch-pause',
+  watchResume: 'clueless:watch-resume',
+  watchTogglePause: 'clueless:watch-toggle-pause',
+  watchStop: 'clueless:watch-stop',
+  watchUpdateOptions: 'clueless:watch-update-options',
+  watchEvent: 'clueless:watch-event'
 });
 
 function createId(prefix) {
@@ -160,6 +168,7 @@ function registerIpcHandlers(options) {
     capabilitiesProvider,
     overlayController,
     meetingService,
+    screenWatchService,
     knowledgeStore,
     dialog,
     ownerWindow
@@ -169,9 +178,14 @@ function registerIpcHandlers(options) {
   }
   const handlers = new Map();
   let meetingOwner = null;
+  let watchOwner = null;
   const unsubscribeMeetingEvents = meetingService?.onEvent?.((payload) => {
     if (!meetingOwner || meetingOwner.isDestroyed?.()) return;
     meetingOwner.send(IPC_CHANNELS.meetingEvent, payload);
+  });
+  const unsubscribeWatchEvents = screenWatchService?.onEvent?.((payload) => {
+    if (!watchOwner || watchOwner.isDestroyed?.()) return;
+    watchOwner.send(IPC_CHANNELS.watchEvent, payload);
   });
 
   const sendEvent = (event, payload) => {
@@ -469,12 +483,33 @@ function registerIpcHandlers(options) {
     });
     kbInvoke(IPC_CHANNELS.kbDeleteDoc, ['profileId', 'docId'], ['profileId', 'docId'], (payload) => knowledgeStore.deleteDocument(payload));
   }
+  if (screenWatchService) {
+    const watchInvoke = (channel, allowed, operation) => handle(channel, async (event, payload) => {
+      watchOwner = assertMeetingSender(event, overlayController);
+      if (!allowed.length) {
+        if (payload !== undefined && (typeof payload !== 'object' || payload === null || Object.keys(payload).length > 0)) {
+          throw new Error('Watch Mode IPC payload is not accepted');
+        }
+        return operation({});
+      }
+      return operation(validateAllowedFields(payload || {}, allowed));
+    });
+    watchInvoke(IPC_CHANNELS.watchStatus, [], () => screenWatchService.getStatus());
+    watchInvoke(IPC_CHANNELS.watchStart, ['mode', 'preset', 'router', 'customPrompt'], (opts) => screenWatchService.start(opts));
+    watchInvoke(IPC_CHANNELS.watchPause, [], () => screenWatchService.pause());
+    watchInvoke(IPC_CHANNELS.watchResume, [], () => screenWatchService.resume());
+    watchInvoke(IPC_CHANNELS.watchTogglePause, [], () => screenWatchService.togglePause());
+    watchInvoke(IPC_CHANNELS.watchStop, [], () => screenWatchService.stop());
+    watchInvoke(IPC_CHANNELS.watchUpdateOptions, ['preset', 'router', 'customPrompt'], (opts) => screenWatchService.updateOptions(opts));
+  }
 
   return () => {
     for (const channel of handlers.keys()) ipcMain.removeHandler?.(channel);
     handlers.clear();
     unsubscribeMeetingEvents?.();
+    unsubscribeWatchEvents?.();
     meetingOwner = null;
+    watchOwner = null;
   };
 }
 

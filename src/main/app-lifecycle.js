@@ -14,6 +14,8 @@ const { MeetingService } = require('../services/meeting-service');
 const { MeetingStore } = require('../services/meeting-store');
 const { KnowledgeStore } = require('../services/knowledge-store');
 const { GeminiDecisionsRouter } = require('../services/gemini-decisions-router');
+const { ScreenDecisionsRouter } = require('../services/screen-decisions-router');
+const { ScreenWatchService } = require('../services/screen-watch-service');
 const { MeetingCopilotService } = require('../services/meeting-copilot-service');
 const { TranscriptionService } = require('../services/transcription-service');
 const { WhisperTranscriptionService } = require('../services/whisper-transcription-service');
@@ -247,6 +249,15 @@ function createApplication(explicitElectron, options = {}) {
     app,
     ownerWindow: () => overlayController.getWindow()
   });
+  const screenWatchService = options.screenWatchService || new ScreenWatchService({
+    captureService,
+    gateway,
+    settingsStore,
+    decisionsRouter: options.screenDecisionsRouter || new ScreenDecisionsRouter({
+      resolveGeminiApiKey: () => gateway.getGeminiApiKey(),
+      resolveOpenAiApiKey: () => gateway.getOpenAiApiKey()
+    })
+  });
   let unregisterIpc;
   let shortcutStatus;
   let tray;
@@ -275,6 +286,7 @@ function createApplication(explicitElectron, options = {}) {
       overlayController,
       capabilitiesProvider: () => getPlatformCapabilities({ electron }),
       meetingService,
+      screenWatchService,
       knowledgeStore,
       dialog: electron.dialog,
       ownerWindow: () => overlayController.getWindow()
@@ -293,6 +305,7 @@ function createApplication(explicitElectron, options = {}) {
         },
         captureDisplay: () => triggerRenderer('captureDisplay'),
         captureArea: () => triggerRenderer('captureArea'),
+        toggleWatch: () => triggerRenderer('toggleWatch'),
         openSettings: () => triggerRenderer('openSettings')
       }
     });
@@ -305,6 +318,7 @@ function createApplication(explicitElectron, options = {}) {
     unregisterIpc?.();
     unregisterShortcuts({ globalShortcut: electron.globalShortcut });
     meetingService.cleanup?.();
+    screenWatchService.cleanup?.();
     clearMediaSession(mediaSession);
     void gateway.abortActivePiRun?.();
     tray?.destroy?.();
@@ -330,6 +344,7 @@ function createApplication(explicitElectron, options = {}) {
     geminiTranscriptionService,
     sherpaTranscriptionService,
     meetingService,
+    screenWatchService,
     cleanup,
     get shortcutStatus() { return shortcutStatus; },
     get tray() { return tray; }

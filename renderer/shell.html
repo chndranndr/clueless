@@ -14,6 +14,7 @@
       <button class="rail-button no-drag" id="capture-display" type="button" title="Capture active display" aria-label="Capture active display">Capture</button>
       <button class="rail-button no-drag" id="capture-area" type="button" title="Capture a screen area" aria-label="Capture a screen area">Area</button>
       <button class="rail-button no-drag" id="meeting-toggle" type="button" title="Show Meeting mode" aria-label="Show Meeting mode" aria-controls="meeting-panel" aria-expanded="false">Meet</button>
+      <button class="rail-button no-drag" id="watch-toggle" type="button" title="Show Watch mode" aria-label="Show Watch mode" aria-controls="watch-panel" aria-expanded="false">Watch</button>
       <span class="rail-context" id="skill-label">general</span>
       <span class="rail-context" id="language-label">auto</span>
       <span class="state-label" id="state-label" role="status">Ready</span>
@@ -169,6 +170,47 @@
       </footer>
     </section>
 
+    <section class="watch-panel" id="watch-panel" aria-labelledby="watch-title" hidden>
+      <header class="watch-header">
+        <div class="watch-title-row">
+          <h2 id="watch-title">Watch</h2>
+          <span class="watch-status" id="watch-status" role="status" aria-live="polite">Idle</span>
+          <span class="watch-badge" id="watch-badge" hidden></span>
+        </div>
+        <div class="watch-header-right">
+          <output class="watch-counter" id="watch-counter" aria-label="Analyzed pages">0/30</output>
+          <button class="icon-button" id="watch-hide" type="button" aria-label="Hide Watch mode">Hide</button>
+        </div>
+      </header>
+      <div class="watch-controls">
+        <div class="watch-selects">
+          <label for="watch-preset">Preset
+            <select id="watch-preset">
+              <option value="auto">Auto</option>
+              <option value="manga-translator">Manga Translator</option>
+              <option value="paper-explainer">Paper Explainer</option>
+              <option value="coding-test">Coding Test</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+          <label for="watch-router">Router
+            <select id="watch-router">
+              <option value="decisions">Decisions API</option>
+              <option value="dhash">Local dHash</option>
+            </select>
+          </label>
+        </div>
+        <textarea id="watch-custom-prompt" rows="2" placeholder="Custom instruction for Watch Mode…" hidden></textarea>
+        <div class="watch-actions">
+          <button class="primary-button" id="watch-start-display" type="button">Watch Screen</button>
+          <button class="secondary-button" id="watch-start-area" type="button">Pin Area</button>
+          <button class="secondary-button" id="watch-pause" type="button" hidden>Pause</button>
+          <button class="danger-button" id="watch-stop" type="button" hidden>Stop</button>
+        </div>
+      </div>
+      <p class="meeting-error" id="watch-error" role="alert" hidden></p>
+    </section>
+
     <section class="timeline" id="timeline" aria-label="Session timeline" aria-live="polite">
       <div class="empty-state" id="empty-state">Ask a question or capture the active display.</div>
     </section>
@@ -257,6 +299,10 @@
             <div class="shortcut-row">
               <dt>Capture an area</dt>
               <dd><kbd>Ctrl/Cmd+Shift+A</kbd></dd>
+            </div>
+            <div class="shortcut-row">
+              <dt>Pause / Resume Watch Mode</dt>
+              <dd><kbd>Ctrl/Cmd+Shift+W</kbd></dd>
             </div>
             <div class="shortcut-row">
               <dt>Open Settings</dt>

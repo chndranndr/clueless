@@ -931,6 +931,7 @@ describe('Scaffold Smoke Tests', () => {
       ['Toggle overlay', 'Ctrl/Cmd+Shift+Space'],
       ['Capture active display', 'Ctrl/Cmd+Shift+C'],
       ['Capture an area', 'Ctrl/Cmd+Shift+A'],
+      ['Pause / Resume Watch Mode', 'Ctrl/Cmd+Shift+W'],
       ['Open Settings', 'Ctrl/Cmd+Shift+,']
     ]);
     assert.match(reference, /Ctrl on Windows · Cmd on macOS\./);
@@ -1019,6 +1020,7 @@ describe('Scaffold Smoke Tests', () => {
       toggle: 'CommandOrControl+Shift+Space',
       captureDisplay: 'CommandOrControl+Shift+C',
       captureArea: 'CommandOrControl+Shift+A',
+      toggleWatch: 'CommandOrControl+Shift+W',
       openSettings: 'CommandOrControl+Shift+,'
     });
     assert.throws(() => validateShortcutMap({ capture: 'ArrowLeft' }), /Arrow-key accelerators/);

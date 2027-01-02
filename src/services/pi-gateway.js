@@ -743,6 +743,7 @@ class PiGateway {
     let providerError = null;
     let output = '';
     let unsubscribe;
+    let imageData = normalizedRequest.image?.data || null;
 
     const abortRun = () => {
       cancelled = true;
@@ -804,7 +805,9 @@ class PiGateway {
           }
         }
       });
-      await session.prompt(prompt);
+      const images = imageData ? [{ type: 'image', data: imageData, mimeType: normalizedRequest.image.mimeType }] : undefined;
+      imageData = null;
+      await session.prompt(prompt, images ? { images } : undefined);
       if (timedOut) {
         return { status: 'failed', text: output, error: { code: 'TIMEOUT', message: 'The provider took too long to respond.', retryable: true } };
       }
@@ -820,6 +823,7 @@ class PiGateway {
       return { status: 'failed', text: output, error: serializeGatewayError(error) };
     } finally {
       clearTimeout(timer);
+      imageData = null;
       externalSignal?.removeEventListener?.('abort', abortRun);
       unsubscribe?.();
       try {

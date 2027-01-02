@@ -86,6 +86,8 @@
     const node = document.createElement('article');
     node.className = 'timeline-entry';
     node.dataset.requestId = entry.requestId || '';
+    if (entry.watchPageId) node.dataset.watchPageId = entry.watchPageId;
+    if (entry.highlighted) node.dataset.highlighted = 'true';
     const source = document.createElement('div');
     source.className = 'entry-meta';
     source.innerHTML = `<span class="entry-source">${escapeHtml(entry.source || 'assistant')}</span><span class="entry-status">${escapeHtml(entry.status || '')}</span>`;
@@ -2010,6 +2012,250 @@
     }
   }
 
+  // Watch Mode state & UI
+  const watchState = {
+    open: false,
+    status: 'idle',
+    analyzedCount: 0,
+    sessionCap: 30,
+    lastBadge: ''
+  };
+
+  function clearWatchHighlights() {
+    for (const entry of state.entries) {
+      if (entry.highlighted) entry.highlighted = false;
+    }
+  }
+
+  function setWatchError(message) {
+    const el = $('watch-error');
+    if (!el) return;
+    const text = message instanceof Error ? message.message : String(message || '');
+    el.textContent = text;
+    el.hidden = !text;
+  }
+
+  function setWatchBadge(label, kind = '') {
+    const el = $('watch-badge');
+    if (!el) return;
+    watchState.lastBadge = label || '';
+    el.textContent = label || '';
+    el.dataset.kind = kind;
+    el.hidden = !label;
+  }
+
+  function renderWatchControls() {
+    const panel = $('watch-panel');
+    const toggle = $('watch-toggle');
+    if (panel) panel.hidden = !watchState.open;
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', String(watchState.open));
+      toggle.setAttribute('aria-label', watchState.open ? 'Hide Watch mode' : 'Show Watch mode');
+    }
+    const statusEl = $('watch-status');
+    const labels = {
+      idle: 'Idle',
+      watching: 'Watching',
+      stabilizing: 'Stabilizing…',
+      checking: 'Checking…',
+      analyzing: 'Analyzing…',
+      paused: 'Paused'
+    };
+    if (statusEl) statusEl.textContent = labels[watchState.status] || watchState.status;
+    const counter = $('watch-counter');
+    if (counter) counter.textContent = `${watchState.analyzedCount}/${watchState.sessionCap}`;
+    const active = watchState.status !== 'idle';
+    const startDisplay = $('watch-start-display');
+    const startArea = $('watch-start-area');
+    const pauseBtn = $('watch-pause');
+    const stopBtn = $('watch-stop');
+    if (startDisplay) startDisplay.hidden = active;
+    if (startArea) startArea.hidden = active;
+    if (pauseBtn) {
+      pauseBtn.hidden = !active;
+      pauseBtn.textContent = watchState.status === 'paused' ? 'Resume' : 'Pause';
+    }
+    if (stopBtn) stopBtn.hidden = !active;
+    const customInput = $('watch-custom-prompt');
+    if (customInput) customInput.hidden = $('watch-preset')?.value !== 'custom';
+  }
+
+  function setWatchPanelOpen(open) {
+    watchState.open = Boolean(open);
+    if (watchState.open && state.meeting.open) setMeetingPanelOpen(false);
+    renderWatchControls();
+  }
+
+  async function startWatchMode(mode) {
+    if (typeof api.startWatch !== 'function') return;
+    setWatchError('');
+    setWatchBadge('');
+    try {
+      const next = await api.startWatch({
+        mode,
+        preset: $('watch-preset')?.value || 'auto',
+        router: $('watch-router')?.value || 'decisions',
+        customPrompt: $('watch-custom-prompt')?.value || ''
+      });
+      watchState.status = next?.state || 'watching';
+      watchState.analyzedCount = next?.analyzedCount ?? 0;
+      watchState.sessionCap = next?.sessionCap ?? 30;
+      renderWatchControls();
+    } catch (error) {
+      if (error?.code !== 'CAPTURE_CANCELLED') setWatchError(error);
+    }
+  }
+
+  async function toggleWatchPause() {
+    if (typeof api.toggleWatchPause !== 'function') return;
+    setWatchError('');
+    try {
+      const next = await api.toggleWatchPause();
+      watchState.status = next?.state || watchState.status;
+      renderWatchControls();
+    } catch (error) {
+      setWatchError(error);
+    }
+  }
+
+  async function stopWatchMode() {
+    if (typeof api.stopWatch !== 'function') return;
+    setWatchError('');
+    try {
+      const next = await api.stopWatch();
+      watchState.status = next?.state || 'idle';
+      watchState.analyzedCount = next?.analyzedCount ?? 0;
+      setWatchBadge('');
+      renderWatchControls();
+    } catch (error) {
+      setWatchError(error);
+    }
+  }
+
+  async function updateWatchOptionsFromUi() {
+    renderWatchControls();
+    if (typeof api.updateWatchOptions !== 'function') return;
+    try {
+      await api.updateWatchOptions({
+        preset: $('watch-preset')?.value || 'auto',
+        router: $('watch-router')?.value || 'decisions',
+        customPrompt: $('watch-custom-prompt')?.value || ''
+      });
+    } catch (error) {
+      setWatchError(error);
+    }
+  }
+
+  function handleWatchEvent(event) {
+    if (!event || typeof event !== 'object') return;
+    if (typeof event.analyzedCount === 'number') watchState.analyzedCount = event.analyzedCount;
+    if (typeof event.sessionCap === 'number') watchState.sessionCap = event.sessionCap;
+    if (event.type === 'started' || event.type === 'resumed') {
+      watchState.status = 'watching';
+    } else if (event.type === 'paused') {
+      watchState.status = 'paused';
+    } else if (event.type === 'stopped') {
+      watchState.status = 'idle';
+      setWatchBadge('');
+    } else if (event.type === 'state' && event.state) {
+      watchState.status = event.state;
+      if (event.lastStatus === 'skipped-typing') setWatchBadge('Typing skipped', 'muted');
+    } else if (event.type === 'analysis-started') {
+      watchState.status = 'analyzing';
+      clearWatchHighlights();
+      const label = event.mode === 'continuation'
+        ? 'Continuation'
+        : event.mode === 'error-hint'
+          ? 'Error Hint'
+          : (event.source === 'dhash' ? 'dHash' : 'New');
+      const kind = event.mode === 'error-hint' ? 'warn' : 'info';
+      setWatchBadge(label, kind);
+      state.entries.push({
+        requestId: event.requestId || '',
+        source: 'watch',
+        status: label,
+        text: '',
+        watchLabel: label,
+        watchPageId: null,
+        watchStreaming: true,
+        highlighted: false
+      });
+      redrawTimeline();
+    } else if (event.type === 'delta') {
+      const target = state.entries.find((e) => e.source === 'watch' && e.requestId && e.requestId === event.requestId)
+        || [...state.entries].reverse().find((e) => e.source === 'watch' && e.watchStreaming);
+      if (target) {
+        target.text += event.delta || '';
+        redrawTimeline();
+      }
+    } else if (event.type === 'completed') {
+      const target = state.entries.find((e) => e.source === 'watch' && e.requestId && e.requestId === event.requestId)
+        || [...state.entries].reverse().find((e) => e.source === 'watch' && e.watchStreaming);
+      if (target) {
+        const label = target.watchLabel || 'Watch';
+        target.watchPageId = event.pageId || target.watchPageId || null;
+        target.text = event.explanation || target.text;
+        target.status = target.watchPageId ? `${label} · ${target.watchPageId}` : label;
+        target.watchStreaming = false;
+      } else if (event.explanation) {
+        const label = event.mode === 'continuation' ? 'Continuation' : event.mode === 'error-hint' ? 'Error Hint' : 'New';
+        state.entries.push({
+          requestId: event.requestId || '',
+          source: 'watch',
+          status: event.pageId ? `${label} · ${event.pageId}` : label,
+          text: event.explanation,
+          watchLabel: label,
+          watchPageId: event.pageId || null,
+          watchStreaming: false,
+          highlighted: false
+        });
+      }
+      redrawTimeline();
+    } else if (event.type === 'cache-hit') {
+      clearWatchHighlights();
+      let existing = event.pageId ? state.entries.find((e) => e.watchPageId === event.pageId) : null;
+      if (existing) {
+        existing.highlighted = true;
+      } else if (event.explanation) {
+        existing = {
+          requestId: '',
+          source: 'watch',
+          status: event.pageId ? `Cached · ${event.pageId}` : 'Cached',
+          text: event.explanation,
+          watchLabel: 'Cached',
+          watchPageId: event.pageId || null,
+          watchStreaming: false,
+          highlighted: true
+        };
+        state.entries.push(existing);
+      }
+      setWatchBadge('Cached', 'cached');
+      redrawTimeline();
+      const timeline = $('timeline');
+      const highlightedNode = timeline?.querySelector?.('.timeline-entry[data-highlighted="true"]');
+      if (highlightedNode && typeof highlightedNode.scrollIntoView === 'function') {
+        highlightedNode.scrollIntoView({ block: 'nearest' });
+      }
+    } else if (event.type === 'cap-reached') {
+      watchState.status = 'paused';
+      setWatchBadge('Cap reached', 'warn');
+    } else if (event.type === 'error') {
+      setWatchError(event.message || 'Watch Mode error.');
+    }
+    renderWatchControls();
+  }
+
+  $('watch-toggle')?.addEventListener('click', () => setWatchPanelOpen(!watchState.open));
+  $('watch-hide')?.addEventListener('click', () => setWatchPanelOpen(false));
+  $('watch-start-display')?.addEventListener('click', () => void startWatchMode('display'));
+  $('watch-start-area')?.addEventListener('click', () => void startWatchMode('area'));
+  $('watch-pause')?.addEventListener('click', () => void toggleWatchPause());
+  $('watch-stop')?.addEventListener('click', () => void stopWatchMode());
+  $('watch-preset')?.addEventListener('change', () => void updateWatchOptionsFromUi());
+  $('watch-router')?.addEventListener('change', () => void updateWatchOptionsFromUi());
+  $('watch-custom-prompt')?.addEventListener('change', () => void updateWatchOptionsFromUi());
+  if (typeof api.onWatchEvent === 'function') api.onWatchEvent(handleWatchEvent);
+
   $('meeting-toggle').addEventListener('click', () => setMeetingPanelOpen(!state.meeting.open));
   $('meeting-kb-toggle')?.addEventListener('click', () => (state.kb.open ? closeKnowledgeBase() : openKnowledgeBase()));
   $('settings-kb-manage')?.addEventListener('click', openKnowledgeBase);
@@ -2045,6 +2291,10 @@
   api.onShortcut((action) => {
     if (action === 'captureDisplay') void captureDisplay();
     if (action === 'captureArea') void captureArea();
+    if (action === 'toggleWatch') {
+      if (watchState.status === 'idle') setWatchPanelOpen(true);
+      else void toggleWatchPause();
+    }
     if (action === 'openSettings') openSettings();
     if (action === 'clickThroughOff') {
       state.clickThrough = false;
@@ -2057,6 +2307,7 @@
   renderRollingSummary();
   renderRollingGlossary();
   renderKnowledgeBase();
+  renderWatchControls();
   void loadSettings().then(loadMeetingStatus, loadMeetingStatus);
   void loadKnowledgeBase();
 })();

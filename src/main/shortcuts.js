@@ -4,6 +4,7 @@ const DEFAULT_SHORTCUTS = Object.freeze({
   toggle: 'CommandOrControl+Shift+Space',
   captureDisplay: 'CommandOrControl+Shift+C',
   captureArea: 'CommandOrControl+Shift+A',
+  toggleWatch: 'CommandOrControl+Shift+W',
   openSettings: 'CommandOrControl+Shift+,'
 });
 
