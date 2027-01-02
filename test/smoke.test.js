@@ -39,7 +39,6 @@ describe('Scaffold Smoke Tests', () => {
   });
 
   test('contracts enforce PRD §8.3 request schema and shapes', () => {
-    // Basic valid text request
     assert.ok(validateRequest({
       requestId: 'req_001',
       sessionId: 'session_001',
@@ -49,7 +48,6 @@ describe('Scaffold Smoke Tests', () => {
       language: 'cpp'
     }));
 
-    // Complete valid capture request with required PRD image shape
     assert.ok(validateRequest({
       requestId: 'req_002',
       sessionId: 'session_001',
@@ -67,7 +65,6 @@ describe('Scaffold Smoke Tests', () => {
       }
     }));
 
-    // Rejections for missing/invalid request properties
     assert.throws(() => validateRequest(null), /must be a non-null object/);
     assert.throws(() => validateRequest({ source: 'text' }), /requires a valid string requestId/);
     assert.throws(() => validateRequest({ requestId: 'req_1' }), /requires a valid string sessionId/);
@@ -80,7 +77,6 @@ describe('Scaffold Smoke Tests', () => {
       /Invalid contextPolicy/
     );
 
-    // Rejections for incomplete PRD image shape
     assert.throws(
       () => validateRequest({
         requestId: 'req_1',
@@ -129,7 +125,6 @@ describe('Scaffold Smoke Tests', () => {
   });
 
   test('contracts enforce PRD §8.4 event schema and shapes', () => {
-    // Basic events
     assert.ok(validateEvent({
       requestId: 'req_001',
       sessionId: 'session_001',
@@ -148,7 +143,6 @@ describe('Scaffold Smoke Tests', () => {
       transcript: 'committed spoken words'
     }));
 
-    // Complete event with required PRD error shape
     assert.ok(validateEvent({
       requestId: 'req_001',
       sessionId: 'session_001',
@@ -160,7 +154,6 @@ describe('Scaffold Smoke Tests', () => {
       }
     }));
 
-    // Rejections for missing/invalid event properties
     assert.throws(() => validateEvent({ type: 'completed' }), /requires a valid string requestId/);
     assert.throws(
       () => validateEvent({ requestId: 'req_1', type: 'completed' }),
@@ -180,7 +173,6 @@ describe('Scaffold Smoke Tests', () => {
       /Event delta must be a string if provided/
     );
 
-    // Rejections for incomplete PRD error shape
     assert.throws(
       () => validateEvent({
         requestId: 'req_1',
@@ -202,33 +194,27 @@ describe('Scaffold Smoke Tests', () => {
   });
 
   test('contracts enforce PRD §8.5 state transitions', () => {
-    // 1. Lifecycle: hidden -> ready -> capturing -> generating -> complete
     assert.equal(transitionOverlayState('hidden', 'toggle'), 'ready');
     assert.equal(transitionOverlayState('ready', 'capture'), 'capturing');
     assert.equal(transitionOverlayState('capturing', 'success'), 'generating');
     assert.equal(transitionOverlayState('generating', 'stream'), 'complete');
 
-    // 2. Alternative inputs: text, voice
     assert.equal(transitionOverlayState('ready', 'text'), 'generating');
     assert.equal(transitionOverlayState('ready', 'voice'), 'listening');
     assert.equal(transitionOverlayState('listening', 'final'), 'generating');
 
-    // 3. Cancellations
     assert.equal(transitionOverlayState('capturing', 'cancel'), 'ready');
     assert.equal(transitionOverlayState('listening', 'cancel'), 'ready');
     assert.equal(transitionOverlayState('generating', 'cancel'), 'ready');
 
-    // 4. Errors & retry/dismiss
     assert.equal(transitionOverlayState('capturing', 'failure'), 'error');
     assert.equal(transitionOverlayState('listening', 'failure'), 'error');
     assert.equal(transitionOverlayState('generating', 'failure'), 'error');
     assert.equal(transitionOverlayState('error', 'retry'), 'generating');
     assert.equal(transitionOverlayState('error', 'dismiss'), 'ready');
 
-    // 5. Clear session
     assert.equal(transitionOverlayState('ready', 'clear'), 'ready');
 
-    // 6. Invalid transitions reject
     assert.throws(
       () => transitionOverlayState('hidden', 'capture'),
       /Invalid transition action "capture" from state "hidden"/
@@ -883,7 +869,6 @@ describe('Scaffold Smoke Tests', () => {
     assert.equal(elements.get('clear-api-key').hidden, false);
     assert.deepEqual(modelSelect.children.map((option) => option.value), ['default', 'gemini-2.5-pro', 'gemini-2.5-flash']);
 
-    // Saving Gemini provider updates Meeting transcription options to Gemini Live or Local Sherpa
     const meetingProviderSelect = elements.get('meeting-transcription-provider');
     assert.deepEqual(meetingProviderSelect.children.map((option) => [option.value, option.textContent]), [
       ['openai', 'OpenAI Realtime'],
@@ -898,7 +883,6 @@ describe('Scaffold Smoke Tests', () => {
     assert.equal(meetingProviderSelect.value, 'gemini');
     assert.match(elements.get('meeting-disclosure').textContent, /Gemini Live/);
 
-    // User can choose local Sherpa while using Gemini provider
     meetingProviderSelect.value = 'sherpa';
     await meetingProviderSelect.listeners.get('change')();
     await new Promise(setImmediate);

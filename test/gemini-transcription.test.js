@@ -245,7 +245,6 @@ test('Gemini provider allows choosing between Gemini Live and local Sherpa witho
   assert.equal(geminiChecks, 2);
   assert.equal(openAiChecks, 0);
 
-  // Switching to local Sherpa while provider is 'gemini' routes to Sherpa
   settings.meetingTranscriptionProvider = 'sherpa';
   assert.deepEqual(await service.getStatus(), { transcriptionConfigured: true, modelInstalled: true });
   assert.equal(sherpaChecks, 1);

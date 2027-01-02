@@ -1,4 +1,3 @@
-// Structured application logger
 function formatLog(level, event, data = {}) {
   return JSON.stringify({
     timestamp: new Date().toISOString(),
